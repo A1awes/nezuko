@@ -1,5 +1,5 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-python captcha_bot.py
+python nezuko.py
 pause
