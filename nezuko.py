@@ -37,7 +37,7 @@ from datetime import datetime
 import mss
 import numpy as np
 import pyautogui
-from openai import OpenAI
+from openai import OpenAI, APIConnectionError
 from PIL import Image, ImageDraw
 
 __version__ = "1.0.0"
@@ -133,7 +133,7 @@ except Exception:
     except Exception:
         pass
 
-client = OpenAI(base_url=f"{BASE_HOST}/v1", api_key="lm-studio")
+client = OpenAI(base_url=f"{BASE_HOST}/v1", api_key="lm-studio", timeout=120, max_retries=1)
 
 PROMPT = """Посмотри на скриншот экрана.
 Есть ли на экране всплывающее окно проверки вроде "Вы ещё смотрите?" с заданием нажать на определённое число или кнопку?
@@ -375,7 +375,15 @@ def choose_monitors(sct) -> list[int]:
 # ════════════════════════════════════════════════════════════════
 def main() -> None:
     banner()
-    model_id = get_model_id()
+    try:
+        model_id = get_model_id()
+    except APIConnectionError:
+        log(f"Не удалось подключиться к LM Studio на {BASE_HOST}", kind="err")
+        log("Запустите сервер: вкладка Developer → Start Server, порт 1235.", kind="info")
+        sys.exit(1)
+    except RuntimeError as e:
+        log(str(e), kind="err")
+        sys.exit(1)
     log(f"Подключено к LM Studio · модель: {model_id}", kind="ok")
 
     with mss.MSS() as sct:
