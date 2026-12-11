@@ -6,7 +6,7 @@ NEZUKO · локальный страж проверки «Вы ещё смот�
 локальной vision-моделью Qwen3-VL через LM Studio → кликает нужную кнопку →
 возвращается в коробку. Вы смотрите кино — Незуко смотрит за вас.
 
-Конвейер (не меняется):
+Конвейер:
   движение? ─да─► сон (ИИ не трогается)
        │нет
        ▼
@@ -37,7 +37,7 @@ from datetime import datetime
 import mss
 import numpy as np
 import pyautogui
-from openai import OpenAI, APIConnectionError
+from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
 __version__ = "1.0.0"
@@ -47,7 +47,7 @@ __version__ = "1.0.0"
 #  НАСТРОЙКИ · все крутилки в одном месте
 # ════════════════════════════════════════════════════════════════
 MODEL_ID = "qwen3-vl-4b-instruct"  # точное имя модели в LM Studio (lmstudio-community/Qwen3-VL-4B-Instruct-GGUF)
-CHECK_INTERVAL = 60               # раз в сколько секунд проверять экран (300 = 5 мин)
+CHECK_INTERVAL = 60                # пауза между проверками экрана, сек (60 = 1 мин, 300 = 5 мин)
 MOTION_SAMPLE_SECONDS = 3          # сколько секунд сравнивать кадры на движение
 RECHECK_FALSE_INTERVAL = 900       # раз в сколько секунд перепроверять статичный кадр после False (900 = 15 мин)
 MAX_CLICK_ATTEMPTS = 2             # сколько раз пробовать кликнуть, если экран остался замершим
@@ -81,7 +81,8 @@ def _enable_ansi() -> bool:
                 k.SetConsoleMode(h, mode.value | 0x0004)
         except Exception:
             pass
-    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    isatty = getattr(sys.stdout, "isatty", None)
+    return bool(isatty and isatty()) and os.environ.get("NO_COLOR") is None
 
 
 USE_COLOR = _enable_ansi()
@@ -233,19 +234,64 @@ def encode_image(img: Image.Image) -> str:
 
 
 # ════════════════════════════════════════════════════════════════
+#  КООРДИНАТЫ И ОТВЕТ ИИ · чистые функции (покрываются тестами)
+# ════════════════════════════════════════════════════════════════
+
+def parse_ai_response(text: str) -> dict:
+    """Извлекает JSON из ответа модели, отрезая возможный блок <think>."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    match = re.search(r"\{.*\}", cleaned, re.S)
+    if not match:
+        log(f"Ответ модели без JSON: {cleaned}", kind="warn")
+        return {"found": False}
+    try:
+        parsed = json.loads(match.group(0))
+        return parsed if isinstance(parsed, dict) else {"found": False}
+    except json.JSONDecodeError:
+        log(f"Битый JSON: {cleaned}", kind="warn")
+        return {"found": False}
+
+
+def parse_bbox(bbox: object) -> list[float] | None:
+    """Валидирует bbox_2d и возвращает [x1, y1, x2, y2] в шкале 0..1000 или None."""
+    if not isinstance(bbox, list) or len(bbox) != 4:
+        return None
+    try:
+        coords = [float(v) for v in bbox]
+    except (TypeError, ValueError):
+        return None
+    if not all(0.0 <= v <= 1000.0 for v in coords):
+        return None
+    return coords
+
+
+def bbox_to_click(coords: list[float], monitor: dict) -> tuple[int, int]:
+    """Переводит нормализованный bbox (0..1000) в абсолютные координаты клика."""
+    x1, y1, x2, y2 = coords
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    click_x = int(monitor["left"] + (cx / 1000.0) * monitor["width"])
+    click_y = int(monitor["top"] + (cy / 1000.0) * monitor["height"])
+    return click_x, click_y
+
+
+# ════════════════════════════════════════════════════════════════
 #  DEBUG · скриншоты кликов с рамкой и крестом
 # ════════════════════════════════════════════════════════════════
 
-def cleanup_debug_screenshots() -> None:
-    if MAX_DEBUG_FILES <= 0 or not os.path.isdir(DEBUG_DIR):
+def cleanup_debug_screenshots(
+    debug_dir: str = DEBUG_DIR,
+    max_files: int = MAX_DEBUG_FILES,
+) -> None:
+    if max_files <= 0 or not os.path.isdir(debug_dir):
         return
     files = sorted(
-        f for f in os.listdir(DEBUG_DIR)
+        f for f in os.listdir(debug_dir)
         if f.startswith("click_") and f.endswith(".jpg")
     )
-    for old_file in files[:-MAX_DEBUG_FILES]:
+    for old_file in files[:-max_files]:
         try:
-            os.remove(os.path.join(DEBUG_DIR, old_file))
+            os.remove(os.path.join(debug_dir, old_file))
         except OSError:
             pass
 
@@ -285,11 +331,10 @@ def save_debug_screenshot(img: Image.Image, bbox: list[float], answer) -> str:
 
 def ask_ai(model_id: str, img: Image.Image, temperature: float = 0.0) -> dict:
     b64 = encode_image(img)
-    response = client.chat.completions.create(
-        model=model_id,
-        temperature=temperature,
-        extra_body={"ttl": 60},
-        messages=[
+    kwargs: dict = {
+        "model": model_id,
+        "temperature": temperature,
+        "messages": [
             {
                 "role": "user",
                 "content": [
@@ -301,19 +346,14 @@ def ask_ai(model_id: str, img: Image.Image, temperature: float = 0.0) -> dict:
                 ],
             }
         ],
-    )
-    text = response.choices[0].message.content or ""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    }
+    # Страховочный TTL отправляем только в режиме автовыгрузки;
+    # при AUTO_UNLOAD=False модель остаётся в памяти без принудительного сброса.
+    if AUTO_UNLOAD:
+        kwargs["extra_body"] = {"ttl": 60}
 
-    match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        log(f"Ответ модели без JSON: {text}", kind="warn")
-        return {"found": False}
-    try:
-        return json.loads(match.group(0))
-    except json.JSONDecodeError:
-        log(f"Битый JSON: {text}", kind="warn")
-        return {"found": False}
+    response = client.chat.completions.create(**kwargs)
+    return parse_ai_response(response.choices[0].message.content or "")
 
 
 # ════════════════════════════════════════════════════════════════
@@ -371,24 +411,27 @@ def choose_monitors(sct) -> list[int]:
 
 
 # ════════════════════════════════════════════════════════════════
-#  ОСНОВНОЙ ЦИКЛ · конвейер не меняется, только оформление вывода
+#  ОСНОВНОЙ ЦИКЛ
 # ════════════════════════════════════════════════════════════════
 def main() -> None:
     banner()
     try:
         model_id = get_model_id()
     except APIConnectionError:
-        log(f"Не удалось подключиться к LM Studio на {BASE_HOST}", kind="err")
-        log("Запустите сервер: вкладка Developer → Start Server, порт 1235.", kind="info")
-        sys.exit(1)
+        log(f"LM Studio не отвечает на {BASE_HOST}", kind="err")
+        log("1. LM Studio → вкладка Developer → Status: Running", kind="warn")
+        log("2. Порт сервера должен совпадать с BASE_HOST (у бота 1235, у LM Studio по умолчанию 1234)", kind="warn")
+        log(f"3. Проверка в браузере: {BASE_HOST}/v1/models — должен показаться JSON", kind="info")
+        return
     except RuntimeError as e:
         log(str(e), kind="err")
-        sys.exit(1)
+        log("Скачай модель в LM Studio (Discover) и проверь MODEL_ID в начале файла.", kind="warn")
+        return
     log(f"Подключено к LM Studio · модель: {model_id}", kind="ok")
 
-    with mss.MSS() as sct:
+    with mss.mss() as sct:
         target_monitors = choose_monitors(sct)
-        log(f"Проверка экрана: каждые {CHECK_INTERVAL} сек · окно движения {MOTION_SAMPLE_SECONDS} сек", kind="info")
+        log(f"Пауза между проверками: {CHECK_INTERVAL} сек · окно движения {MOTION_SAMPLE_SECONDS} сек", kind="info")
         log(f"Перепроверка статики: каждые {RECHECK_FALSE_INTERVAL} сек · попыток клика: {MAX_CLICK_ATTEMPTS}", kind="info")
         log(f"Выгрузка в 0 МБ: {'вкл' if AUTO_UNLOAD else 'выкл'} · debug-скриншоты: {'вкл' if SAVE_DEBUG_SCREENSHOTS else 'выкл'}", kind="info")
         log("Наблюдение запущено. Выход: Ctrl+C · экстренный стоп: мышь в левый верхний угол.", kind="sleep")
@@ -438,35 +481,24 @@ def main() -> None:
                             result = ask_ai(model_id, current_img, temperature=temp)
                             log(f"Ответ за {time.time() - t0:.2f} сек: {result}", kind="ai", monitor=idx)
 
-                            bbox = result.get("bbox_2d")
-                            if result.get("found") and isinstance(bbox, list) and len(bbox) == 4:
-                                try:
-                                    coords = [float(v) for v in bbox]
-                                except (TypeError, ValueError):
-                                    log(f"Некорректный формат координат, не кликаю: {bbox}", kind="warn", monitor=idx)
+                            if result.get("found"):
+                                coords = parse_bbox(result.get("bbox_2d"))
+                                if coords is None:
+                                    log(
+                                        f"Некорректные координаты вне 0..1000, не кликаю: {result.get('bbox_2d')}",
+                                        kind="warn",
+                                        monitor=idx,
+                                    )
                                     if attempt < MAX_CLICK_ATTEMPTS:
                                         continue
                                     last_false_sig[idx] = current_sig
                                     break
-
-                                if not all(0 <= v <= 1000 for v in coords):
-                                    log(f"Странные координаты вне 0..1000, не кликаю: {coords}", kind="warn", monitor=idx)
-                                    if attempt < MAX_CLICK_ATTEMPTS:
-                                        continue
-                                    last_false_sig[idx] = current_sig
-                                    break
-
-                                x1, y1, x2, y2 = coords
-                                cx = (x1 + x2) / 2.0
-                                cy = (y1 + y2) / 2.0
 
                                 if SAVE_DEBUG_SCREENSHOTS:
                                     saved = save_debug_screenshot(current_img, coords, result.get("answer"))
                                     log(f"Скриншот клика сохранён: {saved}", kind="info", monitor=idx)
 
-                                click_x = int(monitor["left"] + (cx / 1000.0) * monitor["width"])
-                                click_y = int(monitor["top"] + (cy / 1000.0) * monitor["height"])
-
+                                click_x, click_y = bbox_to_click(coords, monitor)
                                 old_x, old_y = pyautogui.position()
                                 pyautogui.click(click_x, click_y)
                                 pyautogui.moveTo(old_x, old_y)
@@ -474,24 +506,34 @@ def main() -> None:
                                 last_false_sig[idx] = None
 
                                 # Проверяем, пошло ли видео после клика (пока модель ещё загружена)
+                                time.sleep(2)
+                                sig_c1 = screen_signature(grab_screen(sct, monitor))
+                                time.sleep(2)
+                                img_c2 = grab_screen(sct, monitor)
+                                sig_c2 = screen_signature(img_c2)
+                                if float(np.mean(np.abs(sig_c2 - sig_c1))) >= 1.0:
+                                    log("Видео пошло дальше.", kind="ok", monitor=idx)
+                                    break
+
                                 if attempt < MAX_CLICK_ATTEMPTS:
-                                    time.sleep(2)
-                                    sig_c1 = screen_signature(grab_screen(sct, monitor))
-                                    time.sleep(2)
-                                    img_c2 = grab_screen(sct, monitor)
-                                    sig_c2 = screen_signature(img_c2)
-                                    if float(np.mean(np.abs(sig_c2 - sig_c1))) >= 1.0:
-                                        log("Видео пошло дальше.", kind="ok", monitor=idx)
-                                        break
                                     log("После клика экран всё ещё замер — пробую ещё раз...", kind="warn", monitor=idx)
                                     current_img = img_c2
                                     current_sig = sig_c2
+                                else:
+                                    log(
+                                        "После последней попытки экран всё ещё замер — проверю в следующем цикле.",
+                                        kind="warn",
+                                        monitor=idx,
+                                    )
                             else:
                                 last_false_sig[idx] = current_sig
                                 break
                     else:
                         last_false_sig[idx] = None
 
+            except pyautogui.FailSafeException:
+                log("Failsafe: мышь в углу экрана — Незуко возвращается в коробку.", kind="sleep")
+                return
             except Exception as e:
                 log(f"Ошибка цикла: {e}. Продолжаю работу через {CHECK_INTERVAL} сек...", kind="err")
             finally:
