@@ -1,20 +1,51 @@
+"""
+NEZUKO · локальный страж проверки «Вы ещё смотрите?»
+══════════════════════════════════════════════════════
+
+Спит в коробке (0 МБ) → просыпается, когда экран замер → смотрит скриншот
+локальной vision-моделью Qwen3-VL через LM Studio → кликает нужную кнопку →
+возвращается в коробку. Вы смотрите кино — Незуко смотрит за вас.
+
+Конвейер (не меняется):
+  движение? ─да─► сон (ИИ не трогается)
+       │нет
+       ▼
+  скриншот ─► Qwen3-VL ─► окно найдено? ─нет─► сон
+                              │да
+                              ▼
+                    клик ─► видео пошло? ─нет─► повтор ─► выгрузка в 0 МБ
+
+Всё локально: скриншоты не покидают компьютер. Зависимости: mss, numpy,
+pyautogui, pillow, openai. Поддержка любого числа дисплеев (1, 2, 3, …).
+"""
+
+from __future__ import annotations
+
+# ── стандартная библиотека ──────────────────────────────────────────
 import base64
 import ctypes
 import io
 import json
 import os
 import re
+import sys
 import time
 import urllib.request
 from datetime import datetime
 
+# ── сторонние зависимости ───────────────────────────────────────────
 import mss
 import numpy as np
 import pyautogui
 from openai import OpenAI
 from PIL import Image, ImageDraw
 
-# --- НАСТРОЙКИ ---
+__version__ = "1.0.0"
+
+
+# ════════════════════════════════════════════════════════════════
+#  НАСТРОЙКИ · все крутилки в одном месте
+# ════════════════════════════════════════════════════════════════
 MODEL_ID = "qwen3-vl-4b-instruct"  # точное имя модели в LM Studio (lmstudio-community/Qwen3-VL-4B-Instruct-GGUF)
 CHECK_INTERVAL = 60               # раз в сколько секунд проверять экран (300 = 5 мин)
 MOTION_SAMPLE_SECONDS = 3          # сколько секунд сравнивать кадры на движение
@@ -23,13 +54,77 @@ MAX_CLICK_ATTEMPTS = 2             # сколько раз пробовать к
 AUTO_UNLOAD = True                 # True = сразу выгружать модель в 0 МБ после проверки
 SAVE_DEBUG_SCREENSHOTS = True      # True = сохранять скриншоты с точкой клика в папку debug_clicks
 MAX_DEBUG_FILES = 30               # сколько последних скриншотов хранить в debug_clicks
-# -----------------
 
 BASE_HOST = "http://localhost:1235"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug_clicks")
 
-# Корректные координаты клика при двух мониторах и масштабировании Windows
+
+# ════════════════════════════════════════════════════════════════
+#  КОНСОЛЬНЫЙ ИНТЕРФЕЙС · пастель Catppuccin, без новых зависимостей
+# ════════════════════════════════════════════════════════════════
+class C:
+    """Палитра (truecolor ANSI)."""
+    PINK = "245;194;231"; MAUVE = "203;166;247"; GREEN = "166;227;161"
+    YELLOW = "249;226;175"; RED = "243;139;168"; BLUE = "137;180;250"
+    TEAL = "148;226;213"; TEXT = "205;214;244"; SUB = "166;173;200"; DIM = "108;112;134"
+
+
+def _enable_ansi() -> bool:
+    """Включает ANSI-цвета в консоли Windows и проверяет, что вывод — терминал."""
+    if os.name == "nt":
+        try:
+            k = ctypes.windll.kernel32
+            h = k.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if k.GetConsoleMode(h, ctypes.byref(mode)):
+                k.SetConsoleMode(h, mode.value | 0x0004)
+        except Exception:
+            pass
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+USE_COLOR = _enable_ansi()
+
+
+def _c(rgb: str, s: str, bold: bool = False) -> str:
+    if not USE_COLOR:
+        return s
+    return f"\x1b[{'1;' if bold else ''}38;2;{rgb}m{s}\x1b[0m"
+
+
+_ICON = {"info": "·", "ok": "✓", "warn": "!", "err": "✗",
+         "ai": "◆", "click": "➤", "sleep": "z", "lm": "▣"}
+_TONE = {"info": C.SUB, "ok": C.GREEN, "warn": C.YELLOW, "err": C.RED,
+         "ai": C.MAUVE, "click": C.PINK, "sleep": C.BLUE, "lm": C.TEAL}
+
+
+def log(msg: str, kind: str = "info", monitor: int | None = None) -> None:
+    """Единая строка лога: [время] [M<n>] иконка сообщение."""
+    ts = _c(C.DIM, f"[{datetime.now():%H:%M:%S}]")
+    tag = f" {_c(C.BLUE, f'[M{monitor}]')}" if monitor is not None else ""
+    body = _c(_TONE.get(kind, C.TEXT), f"{_ICON.get(kind, '·')} {msg}",
+              bold=kind in ("click", "err"))
+    print(f"{ts}{tag} {body}", flush=True)
+
+
+def banner() -> None:
+    """Стартовая заставка: коробка со спящей Незуко."""
+    box = ["┌─────────────┐", "│   z  Z  z   │", "│   ( -.- )   │",
+           "│    /|\\      │", "└─────────────┘"]
+    print()
+    for ln in box:
+        print("   " + _c(C.DIM, ln))
+    print("   " + _c(C.PINK, "N E Z U K O", bold=True) + _c(C.DIM, f"  ·  v{__version__}"))
+    print("   " + _c(C.SUB, "спит в коробке · просыпается, когда нужна"))
+    print("   " + _c(C.DIM, "локальный страж проверки «Вы ещё смотрите?»"))
+    print()
+
+
+# ════════════════════════════════════════════════════════════════
+#  WINDOWS · DPI-awareness для корректных координат на любом числе
+#  мониторов и при масштабировании экрана
+# ════════════════════════════════════════════════════════════════
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -54,6 +149,10 @@ PROMPT = """Посмотри на скриншот экрана.
 
 Не пиши ничего, кроме валидного JSON."""
 
+
+# ════════════════════════════════════════════════════════════════
+#  LM STUDIO · подключение, поиск модели, выгрузка из памяти
+# ════════════════════════════════════════════════════════════════
 
 def get_model_id() -> str:
     models = client.models.list().data
@@ -107,10 +206,14 @@ def unload_model(model_id: str) -> None:
             )
             with urllib.request.urlopen(req, timeout=10):
                 pass
-            print(f"[LM Studio] Модель '{inst_id}' выгружена из памяти.")
+            log(f"Модель '{inst_id}' выгружена из памяти.", kind="lm")
         except Exception as e:
-            print(f"[LM Studio] Не удалось выгрузить '{inst_id}':", e)
+            log(f"Не удалось выгрузить '{inst_id}': {e}", kind="warn")
 
+
+# ════════════════════════════════════════════════════════════════
+#  ЗАХВАТ ЭКРАНА · кадры, сигнатуры движения, кодирование
+# ════════════════════════════════════════════════════════════════
 
 def grab_screen(sct, monitor) -> Image.Image:
     raw = sct.grab(monitor)
@@ -128,6 +231,10 @@ def encode_image(img: Image.Image) -> str:
     resized.save(buf, format="JPEG", quality=85)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
+
+# ════════════════════════════════════════════════════════════════
+#  DEBUG · скриншоты кликов с рамкой и крестом
+# ════════════════════════════════════════════════════════════════
 
 def cleanup_debug_screenshots() -> None:
     if MAX_DEBUG_FILES <= 0 or not os.path.isdir(DEBUG_DIR):
@@ -172,6 +279,10 @@ def save_debug_screenshot(img: Image.Image, bbox: list[float], answer) -> str:
     return filepath
 
 
+# ════════════════════════════════════════════════════════════════
+#  AI · запрос к локальной vision-модели
+# ════════════════════════════════════════════════════════════════
+
 def ask_ai(model_id: str, img: Image.Image, temperature: float = 0.0) -> dict:
     b64 = encode_image(img)
     response = client.chat.completions.create(
@@ -196,42 +307,84 @@ def ask_ai(model_id: str, img: Image.Image, temperature: float = 0.0) -> dict:
 
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
-        print("Ответ модели без JSON:", text)
+        log(f"Ответ модели без JSON: {text}", kind="warn")
         return {"found": False}
     try:
         return json.loads(match.group(0))
     except json.JSONDecodeError:
-        print("Битый JSON:", text)
+        log(f"Битый JSON: {text}", kind="warn")
         return {"found": False}
 
 
+# ════════════════════════════════════════════════════════════════
+#  ДИСПЛЕИ · определение, таблица, выбор любого подмножества
+# ════════════════════════════════════════════════════════════════
+def print_monitors(physical: list[dict]) -> None:
+    """Аккуратная таблица всех обнаруженных дисплеев (1, 2, 3, …)."""
+    log(f"Обнаружено дисплеев: {len(physical)}", kind="info")
+    print(_c(C.DIM, f"  {'№':<4}{'Разрешение':<14}{'Позиция':<18}Роль"))
+    print(_c(C.DIM, "  " + "─" * 50))
+    for i, m in enumerate(physical, start=1):
+        res = f"{m['width']}×{m['height']}"
+        pos = f"({m['left']}, {m['top']})"
+        role = "основной" if (m["left"] == 0 and m["top"] == 0) else "дополнительный"
+        num = _c(C.PINK, f"{i:<4}", bold=True)
+        print(f"  {num}{res:<14}{pos:<18}{_c(C.SUB, role)}")
+    print()
+
+
+def parse_monitor_choice(raw: str, count: int) -> list[int]:
+    """Разбирает ответ пользователя: '1,3' / '1 3' / Enter=все / мусор=все."""
+    raw = raw.strip()
+    if not raw:
+        return list(range(1, count + 1))
+    picked: list[int] = []
+    bad: list[str] = []
+    for tok in re.split(r"[,\s;]+", raw):
+        if not tok:
+            continue
+        if tok.isdigit() and 1 <= int(tok) <= count:
+            n = int(tok)
+            if n not in picked:
+                picked.append(n)
+        else:
+            bad.append(tok)
+    if bad:
+        log(f"Игнорирую неверные номера: {', '.join(bad)}", kind="warn")
+    if not picked:
+        log("Не распознал ни одного номера — отслеживаю все дисплеи.", kind="warn")
+        return list(range(1, count + 1))
+    return sorted(picked)
+
+
 def choose_monitors(sct) -> list[int]:
+    """Выбор дисплеев: один, несколько через запятую или все (Enter)."""
     physical = sct.monitors[1:]
     if len(physical) == 1:
+        log("Один дисплей — отслеживаю его.", kind="info")
         return [1]
-
-    print("\nНайдены мониторы:")
-    for i, m in enumerate(physical, start=1):
-        role = " (основной)" if m["left"] == 0 and m["top"] == 0 else ""
-        print(f"  {i}: {m['width']}x{m['height']}{role}")
-
-    choice = input("За каким следить? Введи номер (1, 2) или просто нажми Enter для всех: ").strip()
-    if choice.isdigit() and 1 <= int(choice) <= len(physical):
-        return [int(choice)]
-    return list(range(1, len(physical) + 1))
+    print_monitors(physical)
+    raw = input(_c(C.SUB, "  Какие дисплеи отслеживать? Номера через запятую (напр. 1,3), Enter — все: "))
+    chosen = parse_monitor_choice(raw, len(physical))
+    log(f"Отслеживаю дисплеи: {chosen}", kind="ok")
+    return chosen
 
 
-def main():
+# ════════════════════════════════════════════════════════════════
+#  ОСНОВНОЙ ЦИКЛ · конвейер не меняется, только оформление вывода
+# ════════════════════════════════════════════════════════════════
+def main() -> None:
+    banner()
     model_id = get_model_id()
-    print(f"Подключено к LM Studio. Модель: {model_id}")
+    log(f"Подключено к LM Studio · модель: {model_id}", kind="ok")
 
     with mss.MSS() as sct:
         target_monitors = choose_monitors(sct)
-        print(
-            f"Наблюдение запущено (мониторы: {target_monitors}, проверка раз в {CHECK_INTERVAL} сек, "
-            f"перепроверка статики раз в {RECHECK_FALSE_INTERVAL} сек, "
-            f"мгновенная выгрузка: {'вкл' if AUTO_UNLOAD else 'выкл'}). Выход: Ctrl+C.\n"
-        )
+        log(f"Проверка экрана: каждые {CHECK_INTERVAL} сек · окно движения {MOTION_SAMPLE_SECONDS} сек", kind="info")
+        log(f"Перепроверка статики: каждые {RECHECK_FALSE_INTERVAL} сек · попыток клика: {MAX_CLICK_ATTEMPTS}", kind="info")
+        log(f"Выгрузка в 0 МБ: {'вкл' if AUTO_UNLOAD else 'выкл'} · debug-скриншоты: {'вкл' if SAVE_DEBUG_SCREENSHOTS else 'выкл'}", kind="info")
+        log("Наблюдение запущено. Выход: Ctrl+C · экстренный стоп: мышь в левый верхний угол.", kind="sleep")
+        print()
 
         last_false_sig = {idx: None for idx in target_monitors}
         last_check_time = {idx: 0.0 for idx in target_monitors}
@@ -268,28 +421,28 @@ def main():
                             temp = 0.3 if (is_recheck or attempt > 1) else 0.0
                             tag = f" (попытка {attempt}/{MAX_CLICK_ATTEMPTS})" if attempt > 1 else ""
                             recheck_tag = " [перепроверка]" if is_recheck and attempt == 1 else ""
-                            print(f"[Монитор {idx}] Экран замер — проверяю через ИИ{recheck_tag}{tag}...")
+                            log(f"Экран замер — проверяю через ИИ{recheck_tag}{tag}...", kind="ai", monitor=idx)
 
                             t0 = time.time()
                             last_check_time[idx] = t0
                             ai_used = True
 
                             result = ask_ai(model_id, current_img, temperature=temp)
-                            print(f"[Монитор {idx}] Ответ за {time.time() - t0:.2f} сек:", result)
+                            log(f"Ответ за {time.time() - t0:.2f} сек: {result}", kind="ai", monitor=idx)
 
                             bbox = result.get("bbox_2d")
                             if result.get("found") and isinstance(bbox, list) and len(bbox) == 4:
                                 try:
                                     coords = [float(v) for v in bbox]
                                 except (TypeError, ValueError):
-                                    print(f"[Монитор {idx}] Некорректный формат координат, не кликаю: {bbox}")
+                                    log(f"Некорректный формат координат, не кликаю: {bbox}", kind="warn", monitor=idx)
                                     if attempt < MAX_CLICK_ATTEMPTS:
                                         continue
                                     last_false_sig[idx] = current_sig
                                     break
 
                                 if not all(0 <= v <= 1000 for v in coords):
-                                    print(f"[Монитор {idx}] Странные координаты вне 0..1000, не кликаю: {coords}")
+                                    log(f"Странные координаты вне 0..1000, не кликаю: {coords}", kind="warn", monitor=idx)
                                     if attempt < MAX_CLICK_ATTEMPTS:
                                         continue
                                     last_false_sig[idx] = current_sig
@@ -301,7 +454,7 @@ def main():
 
                                 if SAVE_DEBUG_SCREENSHOTS:
                                     saved = save_debug_screenshot(current_img, coords, result.get("answer"))
-                                    print(f"[Монитор {idx}] Скриншот клика сохранён: {saved}")
+                                    log(f"Скриншот клика сохранён: {saved}", kind="info", monitor=idx)
 
                                 click_x = int(monitor["left"] + (cx / 1000.0) * monitor["width"])
                                 click_y = int(monitor["top"] + (cy / 1000.0) * monitor["height"])
@@ -309,7 +462,7 @@ def main():
                                 old_x, old_y = pyautogui.position()
                                 pyautogui.click(click_x, click_y)
                                 pyautogui.moveTo(old_x, old_y)
-                                print(f"[Монитор {idx}] -> Кликнул по '{result.get('answer')}' в ({click_x}, {click_y})")
+                                log(f"Кликнул по '{result.get('answer')}' в ({click_x}, {click_y})", kind="click", monitor=idx)
                                 last_false_sig[idx] = None
 
                                 # Проверяем, пошло ли видео после клика (пока модель ещё загружена)
@@ -320,9 +473,9 @@ def main():
                                     img_c2 = grab_screen(sct, monitor)
                                     sig_c2 = screen_signature(img_c2)
                                     if float(np.mean(np.abs(sig_c2 - sig_c1))) >= 1.0:
-                                        print(f"[Монитор {idx}] Видео пошло дальше.")
+                                        log("Видео пошло дальше.", kind="ok", monitor=idx)
                                         break
-                                    print(f"[Монитор {idx}] После клика экран всё ещё замер — пробую ещё раз...")
+                                    log("После клика экран всё ещё замер — пробую ещё раз...", kind="warn", monitor=idx)
                                     current_img = img_c2
                                     current_sig = sig_c2
                             else:
@@ -332,7 +485,7 @@ def main():
                         last_false_sig[idx] = None
 
             except Exception as e:
-                print(f"[Ошибка цикла] {e}. Продолжаю работу через {CHECK_INTERVAL} сек...")
+                log(f"Ошибка цикла: {e}. Продолжаю работу через {CHECK_INTERVAL} сек...", kind="err")
             finally:
                 if AUTO_UNLOAD and ai_used:
                     unload_model(model_id)
@@ -344,4 +497,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\nБот остановлен.")
+        print()
+        log("Незуко вернулась в коробку. Бот остановлен.", kind="sleep")
