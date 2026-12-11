@@ -23,6 +23,7 @@
 числом, бот кликает, видео продолжается. Никаких облаков и платных API.
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#313244', 'primaryTextColor': '#cdd6f4', 'primaryBorderColor': '#cba6f7', 'lineColor': '#cba6f7', 'tertiaryColor': '#1e1e2e', 'edgeLabelBackground': '#313244', 'fontFamily': 'monospace'}}}%%
 flowchart LR
     A[🖥️ Экран] --> B{Картинка движется?}
     B -- да --> C[🎋 Незуко спит в коробке · 0 МБ]
