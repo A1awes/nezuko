@@ -1,0 +1,21 @@
+# Скриншоты экрана — НИКОГДА не коммитить
+debug_clicks/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Инструменты
+.pytest_cache/
+.ruff_cache/
+.idea/
+.vscode/
+
+# ОС
+Thumbs.db
+desktop.ini
