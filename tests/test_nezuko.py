@@ -1,3 +1,5 @@
+import json
+
 import nezuko
 
 
@@ -50,3 +52,119 @@ def test_cleanup_debug_screenshots(tmp_path):
         "click_2026-12-12_00-00-04_ans-51.jpg",
         "other.jpg",
     ]
+
+
+def test_load_config_creates_default(tmp_path):
+    cfg_file = tmp_path / "config.json"
+    cfg = nezuko.load_config(str(cfg_file))
+
+    assert cfg_file.exists()
+    assert cfg == nezuko.DEFAULT_CONFIG
+    assert json.loads(cfg_file.read_text(encoding="utf-8")) == nezuko.DEFAULT_CONFIG
+
+
+def test_load_config_merges_and_validates(tmp_path):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "base_host": "http://localhost:1234/",
+                "check_interval": 300,
+                "auto_unload": False,
+                "max_debug_files": -5,
+                "model_id": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = nezuko.load_config(str(cfg_file))
+    assert cfg["base_host"] == "http://localhost:1234"
+    assert cfg["check_interval"] == 300
+    assert cfg["auto_unload"] is False
+    assert cfg["max_debug_files"] == 0
+    assert cfg["model_id"] == nezuko.DEFAULT_CONFIG["model_id"]
+    assert cfg["recheck_false_interval"] == 900
+
+
+def test_load_config_invalid_json_preserves_file(tmp_path):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text("{broken json", encoding="utf-8")
+
+    cfg = nezuko.load_config(str(cfg_file))
+    assert cfg == nezuko.DEFAULT_CONFIG
+    assert cfg_file.read_text(encoding="utf-8") == "{broken json"
+
+
+def test_parse_action_en_and_ru():
+    assert nezuko.parse_action("r") == "restart"
+    assert nezuko.parse_action("К") == "restart"
+    assert nezuko.parse_action("1") == "restart"
+    assert nezuko.parse_action("s") == "settings"
+    assert nezuko.parse_action("Ы") == "settings"
+    assert nezuko.parse_action("н") == "settings"
+    assert nezuko.parse_action("2") == "settings"
+    assert nezuko.parse_action("p") == "presets"
+    assert nezuko.parse_action("З") == "presets"
+    assert nezuko.parse_action("3") == "presets"
+    assert nezuko.parse_action("b") == "welcome"
+    assert nezuko.parse_action("") == "exit"
+    assert nezuko.parse_action("q") == "exit"
+
+
+def test_parse_welcome_action():
+    assert nezuko.parse_welcome_action("") == "start"
+    assert nezuko.parse_welcome_action("s") == "settings"
+    assert nezuko.parse_welcome_action("Ы") == "settings"
+    assert nezuko.parse_welcome_action("p") == "presets"
+    assert nezuko.parse_welcome_action("З") == "presets"
+    assert nezuko.parse_welcome_action("r") == "refresh"
+    assert nezuko.parse_welcome_action("q") == "exit"
+    assert nezuko.parse_welcome_action("Й") == "exit"
+    assert nezuko.parse_welcome_action("xyz") == "invalid"
+
+
+def test_parse_setting_input_and_presets(tmp_path):
+    assert nezuko.parse_setting_input("check_interval", "120") == (True, 120)
+    assert nezuko.parse_setting_input("check_interval", "0")[0] is False
+    assert nezuko.parse_setting_input("check_interval", "abc")[0] is False
+    assert nezuko.parse_setting_input("max_debug_files", "0") == (True, 0)
+    assert nezuko.parse_setting_input("auto_unload", "нет") == (True, False)
+    assert nezuko.parse_setting_input("base_host", "http://127.0.0.1:1234/") == (
+        True,
+        "http://127.0.0.1:1234",
+    )
+    assert nezuko.parse_setting_input("base_host", "localhost:1234")[0] is False
+
+    assert nezuko.detect_preset_name(nezuko.DEFAULT_CONFIG) == "Обычный"
+    updated, name = nezuko.apply_preset(nezuko.DEFAULT_CONFIG, "2")
+    assert name == "Ночной / кино"
+    assert nezuko.detect_preset_name(updated) == "Ночной / кино"
+    assert updated["check_interval"] == 300
+    assert updated["auto_unload"] is True
+
+    custom = updated.copy()
+    custom["check_interval"] = 180
+    assert nezuko.detect_preset_name(custom) == "Свой"
+
+    same, none_name = nezuko.apply_preset(nezuko.DEFAULT_CONFIG, "99")
+    assert none_name is None
+    assert same == nezuko.DEFAULT_CONFIG
+
+    cfg_file = tmp_path / "config.json"
+    assert nezuko.save_config(updated, str(cfg_file)) is True
+    assert nezuko.load_config(str(cfg_file))["check_interval"] == 300
+
+
+def test_format_monitors_summary():
+    assert nezuko.format_monitors_summary([]) == "не определены"
+    assert nezuko.format_monitors_summary([{"width": 1920, "height": 1080}]) == "1 шт. (1920×1080)"
+    multi = nezuko.format_monitors_summary(
+        [{"width": 2560, "height": 1440}, {"width": 1920, "height": 1080}]
+    )
+    assert multi == "2 шт. (2560×1440, 1920×1080) · выбор после Enter"
+
+
+def test_sleep_interruptible_zero():
+    nezuko._sleep_interruptible(0)
+    nezuko._sleep_interruptible(0.01)
