@@ -33,7 +33,7 @@ jobs:
 
       - name: Build nezuko.exe
         run: |
-          pyinstaller --onefile --console --clean --collect-data certifi --name nezuko nezuko.py
+          pyinstaller --onefile --console --clean --collect-data certifi --icon assets/nezuko.ico --name nezuko nezuko.py
 
       - name: Smoke test binary
         run: |
