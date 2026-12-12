@@ -1,12 +1,16 @@
-# Скриншоты экрана — НИКОГДА не коммитить
+# Скриншоты экрана и локальный конфиг — НЕ коммитить
 debug_clicks/
+config.json
+
+# Сборка PyInstaller
+build/
+dist/
+*.spec
 
 # Python
 __pycache__/
 *.py[cod]
 *.egg-info/
-build/
-dist/
 .venv/
 venv/
 
