@@ -42,7 +42,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.0.0"
+__version__ = "1.0.2"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -134,9 +134,9 @@ PROMPT = """Посмотри на скриншот экрана.
 Если ОКНО ЕСТЬ (на цифрах могут быть мелкие визуальные помехи и штрихи — игнорируй их):
 1. Прочитай целевое число из задания ("Нажмите на число ...") — запиши в "answer".
 2. Прочитай слева направо ВСЕ кнопки с вариантами ответа в ряду (НЕ верхнее число-подсказку и НЕ кнопку закрытия) — запиши списком в "options".
-3. Сопоставь "answer" с каждым вариантом в "options" и укажи порядковый номер совпавшей кнопки слева направо (считая с 1) в "match_index".
-4. Верни строго JSON с координатами именно этой кнопки из ряда вариантов в шкале от 0 до 1000:
-{"found": true, "answer": "51", "options": ["15", "52", "51", "11"], "match_index": 3, "bbox_2d": [x1, y1, x2, y2]}
+3. Найди ОДНУ конкретную кнопку из этого ряда, на которой написано число "answer".
+4. Верни строго JSON с координатами ТОЛЬКО ЭТОЙ ОДНОЙ кнопки в шкале от 0 до 1000 (НЕ обводи весь ряд из 4 кнопок целиком):
+{"found": true, "answer": "<число из задания>", "options": ["<кнопка 1>", "<кнопка 2>", "<кнопка 3>", "<кнопка 4>"], "bbox_2d": [x1, y1, x2, y2]}
 
 Не пиши ничего, кроме валидного JSON."""
 
@@ -798,6 +798,36 @@ def parse_bbox(bbox: object) -> list[float] | None:
     return coords
 
 
+def resolve_button_bbox(result: dict, coords: list[float]) -> tuple[list[float], bool]:
+    """Страховка: если модель обвела весь ряд кнопок вместо одной (широкий bbox),
+    делит ряд по числу вариантов в options и выбирает нужную кнопку.
+    Числа сравниваются только по цифрам, чтобы пробелы и кавычки не мешали."""
+    x1, y1, x2, y2 = coords
+    rx1, rx2 = sorted([x1, x2])
+    ry1, ry2 = sorted([y1, y2])
+    width = rx2 - rx1
+    height = ry2 - ry1
+
+    options = result.get("options")
+    answer = re.sub(r"\D", "", str(result.get("answer", "")))
+    if (
+        height > 0
+        and width / height >= 2.8
+        and isinstance(options, list)
+        and len(options) >= 2
+        and answer
+    ):
+        norm_opts = [re.sub(r"\D", "", str(o)) for o in options]
+        if answer in norm_opts:
+            idx = norm_opts.index(answer)
+            slot_w = width / len(norm_opts)
+            sx1 = rx1 + idx * slot_w
+            sx2 = sx1 + slot_w
+            return [round(sx1, 1), ry1, round(sx2, 1), ry2], True
+
+    return coords, False
+
+
 def bbox_to_click(coords: list[float], monitor: dict) -> tuple[int, int]:
     """Переводит нормализованный bbox (0..1000) в абсолютные координаты клика."""
     x1, y1, x2, y2 = coords
@@ -1055,6 +1085,25 @@ def run_session() -> None:
                                         kind="warn",
                                         monitor=idx,
                                     )
+                                    if attempt < max_click_attempts:
+                                        continue
+                                    last_false_sig[idx] = current_sig
+                                    break
+
+                                coords, was_split = resolve_button_bbox(result, coords)
+                                if was_split:
+                                    log(
+                                        f"Модель обвела весь ряд — вырезал нужную кнопку '{result.get('answer')}': {coords}",
+                                        kind="warn",
+                                        monitor=idx,
+                                    )
+
+                                # Страховка: рамка всё ещё слишком широкая и не разделилась —
+                                # клик попал бы в зазор между кнопками, поэтому не кликаем.
+                                bw = abs(coords[2] - coords[0])
+                                bh = abs(coords[3] - coords[1])
+                                if not was_split and bh > 0 and bw / bh >= 2.8:
+                                    log("Рамка слишком широкая и не разделилась — не кликаю.", kind="warn", monitor=idx)
                                     if attempt < max_click_attempts:
                                         continue
                                     last_false_sig[idx] = current_sig
