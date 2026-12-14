@@ -27,12 +27,14 @@ import base64
 import ctypes
 import io
 import json
+import logging
 import os
 import re
 import sys
 import time
 import urllib.request
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 
 # ── сторонние зависимости ───────────────────────────────────────────
 import httpx
@@ -42,7 +44,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -62,6 +64,11 @@ def get_app_dir() -> str:
 APP_DIR = get_app_dir()
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 DEBUG_DIR = os.path.join(APP_DIR, "debug_clicks")
+LOG_PATH = os.path.join(APP_DIR, "nezuko.log")
+
+# Жёсткий предел F5 на одно непрерывное зависание, чтобы не спамить при пропавшем интернете
+MAX_RELOADS_PER_STUCK = 2
+FAST_RECHECK_CYCLES = 3
 
 DEFAULT_CONFIG: dict = {
     "model_id": "qwen3-vl-4b-instruct",   # точное имя модели в LM Studio
@@ -72,6 +79,11 @@ DEFAULT_CONFIG: dict = {
     "max_click_attempts": 2,              # попыток клика подряд, если экран остался замершим
     "auto_unload": True,                  # True = сразу выгружать модель в 0 МБ после проверки
     "recover_player_errors": True,        # True = восстанавливать упавший плеер (переподключение / выход из полноэкрана)
+    "stuck_reload_cycles": 4,             # сколько циклов подряд буферизации/ошибки до F5 и поиска плеера (0 = выкл)
+    "auto_fullscreen_after_reload": True, # True = возвращать плеер в полноэкранный режим после F5 и клика по Play
+    "fast_recheck_seconds": 15,           # пауза быстрой перепроверки после клика/перезагрузки, сек
+    "keep_screen_awake": True,            # True = не давать Windows гасить экран во время наблюдения
+    "save_log_file": True,                # True = писать чистый лог в nezuko.log (ротация 1 МБ × 3)
     "save_debug_screenshots": True,       # True = сохранять скриншоты с точкой клика в debug_clicks/
     "max_debug_files": 30,                # сколько последних скриншотов хранить
 }
@@ -85,6 +97,11 @@ SETTINGS_SPEC: list[tuple[str, str, str, str]] = [
     ("max_click_attempts", "Попыток клика подряд", "раз", "сколько раз пробовать кликнуть, если экран остался замершим"),
     ("auto_unload", "Выгрузка модели в 0 МБ", "", "выгружать нейросеть из памяти сразу после проверки"),
     ("recover_player_errors", "Восстановление плеера", "", "анализировать ошибки плеера и нажимать переподключение / выход из полноэкрана"),
+    ("stuck_reload_cycles", "Циклов до F5 при сбое", "цикл.", "через сколько циклов буферизации/ошибки обновить страницу (0 = без F5)"),
+    ("auto_fullscreen_after_reload", "Полный экран после F5", "", "возвращать плеер в полноэкранный режим после автозапуска"),
+    ("fast_recheck_seconds", "Быстрая перепроверка", "сек", "пауза после клика для отлова двойной капчи или спиннера"),
+    ("keep_screen_awake", "Не гасить экран Windows", "", "запрещать отключение дисплея на время наблюдения"),
+    ("save_log_file", "Запись лога в nezuko.log", "", "сохранять журнал событий в файл рядом с программой"),
     ("save_debug_screenshots", "Debug-скриншоты кликов", "", "сохранять скриншоты с рамкой и точкой клика в debug_clicks/"),
     ("max_debug_files", "Лимит debug-файлов", "шт.", "сколько последних скриншотов хранить (0 = без автоочистки)"),
     ("model_id", "Модель в LM Studio", "", "точное имя модели из вкладки My Models"),
@@ -183,18 +200,79 @@ PROMPT_FULL = """Посмотри на скриншот экрана. Опред
 PROMPT = PROMPT_FULL
 
 
-def build_prompt(recover_player_errors: bool = True, failed_button: str | None = None) -> str:
-    """Формирует промпт с учётом режима восстановления плеера и предыдущей неудачной попытки."""
+PROMPT_POST_RELOAD = """Страницу с видеоплеером только что обновили по F5. Посмотри на скриншот и найди основной видеоплеер на странице.
+
+Отличительные черты остановленного плеера:
+- Крупная область видеоплеера с большой круглой кнопкой Play (часто фиолетовой с белым треугольником ▶) по центру.
+- Ниже названия серии/кнопки Play может быть кнопка продолжения с последней минуты вроде "Продолжить с 44:31 · 1 эп." (появляется при хорошем интернете).
+
+Выбери СТРОГО ОДНО действие:
+
+1) Если плеер виден И на нём есть кнопка продолжения с сохранённого времени ("Продолжить с ..." / "Продолжить просмотр"):
+   ПРИОРИТЕТ №1 — нажми именно её, чтобы не потерять минуту просмотра. Верни:
+   {"action": "click_resume", "answer": "Продолжить с ...", "bbox_2d": [x1, y1, x2, y2]}
+
+2) Если плеер виден, кнопки "Продолжить с ..." НЕТ, но есть центральная кнопка Play (большой кружок с ▶) или кнопка "Повторить" / "Переподключиться":
+   Выбери кнопку Play (или "Повторить"). Верни:
+   {"action": "click_play", "answer": "Play", "bbox_2d": [x1, y1, x2, y2]}
+
+3) Если видеоплеер виден и видео уже воспроизводится (нет центральной кнопки Play и нет сообщения об ошибке):
+   {"action": "playing"}
+
+4) Если на экране системная ошибка браузера ("Нет подключения к интернету", ERR_...), проверка Cloudflare/капча входа или совсем посторонняя страница без сайта с видео:
+   {"action": "abort"}
+
+5) Если основного видеоплеера на видимой части страницы сейчас НЕТ (он уехал выше или ниже при прокрутке):
+   {"action": "not_found"}
+
+Координаты bbox_2d строго в шкале от 0 до 1000. Не пиши ничего, кроме валидного JSON."""
+
+
+PROMPT_FULLSCREEN = """Видеоплеер только что запустил воспроизведение после обновления страницы.
+Посмотри на скриншот и определи, можно ли развернуть плеер на весь экран:
+
+1) Если плеер УЖЕ развёрнут на весь экран (не видно вкладок, адресной строки браузера и элементов сайта вокруг видео):
+   {"action": "already_fullscreen"}
+
+2) Если плеер находится внутри страницы И на нижней панели управления плеера видна кнопка полноэкранного режима (иконка из 4 уголков ⛶ / квадрата со стрелками в правом нижнем углу плеера):
+   Выбери ТОЛЬКО кнопку полного экрана (НЕ нажимай «Картинка в картинке», настройки ⚙, звук или паузу):
+   {"action": "click_fullscreen", "bbox_2d": [x1, y1, x2, y2]}
+
+3) Если кнопка полноэкранного режима скрыта или не видна:
+   {"action": "not_found"}
+
+Координаты bbox_2d строго в шкале от 0 до 1000. Не пиши ничего, кроме валидного JSON."""
+
+
+def build_prompt(
+    recover_player_errors: bool = True,
+    failed_button: str | None = None,
+    failed_buttons: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Формирует промпт с учётом режима восстановления плеера и уже не сработавших кнопок."""
     if not recover_player_errors:
         return PROMPT_CHECK
+
+    tried: list[str] = []
+    if failed_buttons:
+        for b in failed_buttons:
+            name = str(b).strip()
+            if name and name not in tried:
+                tried.append(name)
     if failed_button:
+        name = str(failed_button).strip()
+        if name and name not in tried:
+            tried.append(name)
+
+    if tried:
+        joined = ", ".join(f'"{b}"' for b in tried)
         return (
             PROMPT_FULL
-            + f'\n\nВажно: предыдущий клик по кнопке "{failed_button}" ещё не запустил видео. '
+            + f"\n\nВажно: предыдущие клики по кнопкам ({joined}) не запустили видео. "
             "Если кнопка пропала и сейчас идёт загрузка (чёрный экран с колёсиком загрузки без кнопок ошибки), "
             'НЕ вмешивайся и верни {"found": false, "loading": true}. '
-            "Если ошибка с кнопками осталась: выбери другую подходящую кнопку (например, «Выйти из полноэкранного режима»), "
-            "а если кнопка одна — нажми её повторно."
+            "Если ошибка с кнопками осталась: НЕ нажимай повторно уже не сработавшую кнопку, если есть другой вариант; "
+            "если кнопка одна — нажми её повторно."
         )
     return PROMPT_FULL
 
@@ -283,13 +361,55 @@ _TONE = {"info": C.SUB, "ok": C.GREEN, "warn": C.YELLOW, "err": C.RED,
          "ai": C.MAUVE, "click": C.PINK, "sleep": C.BLUE, "lm": C.TEAL}
 
 
+_FILE_LOGGER: logging.Logger | None = None
+
+
+def setup_file_logger(enabled: bool, log_path: str = LOG_PATH) -> None:
+    """Настраивает или отключает запись чистого (без ANSI) лога в файл с ротацией."""
+    global _FILE_LOGGER
+    logger = logging.getLogger("nezuko.file")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
+    _FILE_LOGGER = None
+    if not enabled:
+        return
+    try:
+        handler = RotatingFileHandler(
+            log_path,
+            maxBytes=1_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        logger.addHandler(handler)
+        _FILE_LOGGER = logger
+    except OSError:
+        _FILE_LOGGER = None
+
+
 def log(msg: str, kind: str = "info", monitor: int | None = None) -> None:
-    """Единая строка лога: [время] [M<n>] иконка сообщение."""
-    ts = _c(C.DIM, f"[{datetime.now():%H:%M:%S}]")
+    """Единая строка лога: [время] [M<n>] иконка сообщение (в консоль и в nezuko.log)."""
+    now_str = f"{datetime.now():%H:%M:%S}"
+    icon = _ICON.get(kind, "·")
+    ts = _c(C.DIM, f"[{now_str}]")
     tag = f" {_c(C.BLUE, f'[M{monitor}]')}" if monitor is not None else ""
-    body = _c(_TONE.get(kind, C.TEXT), f"{_ICON.get(kind, '·')} {msg}",
+    body = _c(_TONE.get(kind, C.TEXT), f"{icon} {msg}",
               bold=kind in ("click", "err"))
     print(f"{ts}{tag} {body}", flush=True)
+
+    if _FILE_LOGGER is not None:
+        date_str = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+        plain_tag = f" [M{monitor}]" if monitor is not None else ""
+        try:
+            _FILE_LOGGER.info(f"[{date_str}]{plain_tag} {icon} {msg}")
+        except Exception:
+            pass
 
 
 def banner() -> None:
@@ -325,6 +445,21 @@ except Exception:
     except Exception:
         pass
 
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def set_keep_awake(enabled: bool) -> None:
+    """Не даёт Windows гасить дисплей во время активного наблюдения (безопасный no-op вне Windows)."""
+    if os.name != "nt":
+        return
+    try:
+        flags = _ES_CONTINUOUS | (_ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED if enabled else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
 
 # ════════════════════════════════════════════════════════════════
 #  НАСТРОЙКИ И ПРЕСЕТЫ · загрузка, сохранение, валидация, экраны
@@ -340,7 +475,12 @@ def _coerce_config_value(key: str, val: object, default: object) -> object:
             num = int(val)
         except (TypeError, ValueError):
             return default
-        min_val = 0 if key == "max_debug_files" else 1
+        if key in ("max_debug_files", "stuck_reload_cycles"):
+            min_val = 0
+        elif key == "fast_recheck_seconds":
+            min_val = 5
+        else:
+            min_val = 1
         return max(min_val, num)
     if isinstance(default, str):
         if not isinstance(val, str) or not val.strip():
@@ -410,7 +550,12 @@ def parse_setting_input(key: str, raw: str) -> tuple[bool, object]:
             num = int(text)
         except ValueError:
             return False, "Нужно ввести целое число."
-        min_val = 0 if key == "max_debug_files" else 1
+        if key in ("max_debug_files", "stuck_reload_cycles"):
+            min_val = 0
+        elif key == "fast_recheck_seconds":
+            min_val = 5
+        else:
+            min_val = 1
         if num < min_val:
             return False, f"Значение должно быть не меньше {min_val}."
         return True, num
@@ -816,6 +961,34 @@ def screen_signature(img: Image.Image) -> np.ndarray:
     return np.asarray(img.resize((160, 90)).convert("L"), dtype=np.int16)
 
 
+def screens_similar(
+    sig_a: np.ndarray,
+    sig_b: np.ndarray,
+    global_thresh: float = 1.5,
+    block_thresh: float = 4.0,
+    min_changed_blocks: int = 2,
+) -> bool:
+    """Сравнивает два статичных кадра для кэша last_false_sig.
+    Использует сетку 8×4: одиночный мигающий блок (напр. часы в углу) игнорируется,
+    но тёмное окно проверки на тёмном фоне (4–8 блоков) сразу сбрасывает кэш."""
+    diff = np.abs(sig_a - sig_b)
+    if float(np.mean(diff)) >= global_thresh:
+        return False
+
+    h, w = diff.shape
+    if h < 4 or w < 8:
+        return True
+
+    changed_blocks = 0
+    for row in np.array_split(diff, 4, axis=0):
+        for blk in np.array_split(row, 8, axis=1):
+            if float(np.mean(blk)) >= block_thresh:
+                changed_blocks += 1
+                if changed_blocks >= min_changed_blocks:
+                    return False
+    return True
+
+
 def encode_image(img: Image.Image) -> str:
     resized = img.copy()
     resized.thumbnail((1280, 720))
@@ -868,12 +1041,26 @@ def is_forbidden_answer(answer: object) -> bool:
 
 def resolve_button_bbox(result: dict, coords: list[float]) -> tuple[list[float] | None, bool]:
     """Страховка для числовой проверки (type='check'):
-    если модель обвела весь ряд кнопок вместо одной (ширина >= 2.8 * высоты),
-    делит ряд по options (сравнивая по цифрам) и вырезает нужную кнопку.
-    Если ряд числовой, но разделить его не удалось — возвращает (None, False),
-    чтобы не кликать в пустой зазор. Кнопки 'continue' и 'player_error' не трогает."""
+    1) Проверяет, что целевое число answer есть среди options (даже при нормальной узкой рамке).
+    2) Если модель обвела весь ряд кнопок вместо одной (ширина >= 2.8 * высоты),
+       делит ряд по options (сравнивая по цифрам) и вырезает нужную кнопку.
+    3) Если число не найдено в options или широкий ряд не удалось разделить — возвращает (None, False),
+       чтобы не кликать наугад. Кнопки 'continue' и 'player_error' не трогает."""
     if result.get("type", "check") != "check":
         return coords, False
+
+    ans_digits = _digits_only(result.get("answer"))
+    if not ans_digits:
+        # Текстовая кнопка (напр. модель пометила «Продолжить просмотр» как check) — не режем и не блокируем
+        return coords, False
+
+    options = result.get("options")
+    norm_opts: list[str] = []
+    if isinstance(options, list) and options:
+        norm_opts = [_digits_only(o) for o in options]
+        if any(norm_opts) and ans_digits not in norm_opts:
+            # Модель назвала число, которого нет среди прочитанных кнопок — не кликаем
+            return None, False
 
     x1, y1, x2, y2 = coords
     rx1, rx2 = sorted([x1, x2])
@@ -884,20 +1071,12 @@ def resolve_button_bbox(result: dict, coords: list[float]) -> tuple[list[float] 
     if height <= 0 or width / height < 2.8:
         return coords, False
 
-    ans_digits = _digits_only(result.get("answer"))
-    if not ans_digits:
-        # Текстовая кнопка (напр. модель пометила «Продолжить просмотр» как check) — не режем и не блокируем
-        return coords, False
-
-    options = result.get("options")
-    if isinstance(options, list) and len(options) >= 2:
-        norm_opts = [_digits_only(o) for o in options]
-        if all(norm_opts) and ans_digits in norm_opts:
-            idx = norm_opts.index(ans_digits)
-            slot_w = width / len(norm_opts)
-            sx1 = rx1 + idx * slot_w
-            sx2 = sx1 + slot_w
-            return [round(sx1, 1), ry1, round(sx2, 1), ry2], True
+    if len(norm_opts) >= 2 and all(norm_opts) and ans_digits in norm_opts:
+        idx = norm_opts.index(ans_digits)
+        slot_w = width / len(norm_opts)
+        sx1 = rx1 + idx * slot_w
+        sx2 = sx1 + slot_w
+        return [round(sx1, 1), ry1, round(sx2, 1), ry2], True
 
     # Числовая проверка, но широкая рамка на весь ряд и разделить её не удалось
     return None, False
@@ -972,20 +1151,15 @@ def save_debug_screenshot(
 #  AI · запрос к локальной vision-модели
 # ════════════════════════════════════════════════════════════════
 
-def ask_ai(
+def _ask_vision(
     client: OpenAI,
     model_id: str,
     img: Image.Image,
+    prompt_text: str,
     temperature: float = 0.0,
     auto_unload: bool = True,
-    recover_player_errors: bool = True,
-    failed_button: str | None = None,
 ) -> dict:
     b64 = encode_image(img)
-    prompt_text = build_prompt(
-        recover_player_errors=recover_player_errors,
-        failed_button=failed_button,
-    )
     kwargs: dict = {
         "model": model_id,
         "temperature": temperature,
@@ -1009,6 +1183,337 @@ def ask_ai(
 
     response = client.chat.completions.create(**kwargs)
     return parse_ai_response(response.choices[0].message.content or "")
+
+
+def ask_ai(
+    client: OpenAI,
+    model_id: str,
+    img: Image.Image,
+    temperature: float = 0.0,
+    auto_unload: bool = True,
+    recover_player_errors: bool = True,
+    failed_button: str | None = None,
+    failed_buttons: list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    prompt_text = build_prompt(
+        recover_player_errors=recover_player_errors,
+        failed_button=failed_button,
+        failed_buttons=failed_buttons,
+    )
+    return _ask_vision(
+        client,
+        model_id,
+        img,
+        prompt_text,
+        temperature=temperature,
+        auto_unload=auto_unload,
+    )
+
+
+def ask_ai_post_reload(
+    client: OpenAI,
+    model_id: str,
+    img: Image.Image,
+    temperature: float = 0.0,
+    auto_unload: bool = True,
+) -> dict:
+    """Специализированный запрос после F5: ищет плеер, кнопку «Продолжить с ...» или Play."""
+    return _ask_vision(
+        client,
+        model_id,
+        img,
+        PROMPT_POST_RELOAD,
+        temperature=temperature,
+        auto_unload=auto_unload,
+    )
+
+
+def ask_ai_fullscreen(
+    client: OpenAI,
+    model_id: str,
+    img: Image.Image,
+    temperature: float = 0.0,
+    auto_unload: bool = True,
+) -> dict:
+    """Запрос после запуска видео: ищет иконку полноэкранного режима ⛶ на панели плеера."""
+    return _ask_vision(
+        client,
+        model_id,
+        img,
+        PROMPT_FULLSCREEN,
+        temperature=temperature,
+        auto_unload=auto_unload,
+    )
+
+
+def _check_video_moving(sct, monitor: dict, settle_wait: float = 2.0) -> tuple[bool, Image.Image, np.ndarray]:
+    """Ждёт settle_wait сек, затем сравнивает два кадра через 2 сек и возвращает (движется, кадр, сигнатура)."""
+    _sleep_interruptible(settle_wait)
+    sig_c1 = screen_signature(grab_screen(sct, monitor))
+    _sleep_interruptible(2.0)
+    img_c2 = grab_screen(sct, monitor)
+    sig_c2 = screen_signature(img_c2)
+    moving = float(np.mean(np.abs(sig_c2 - sig_c1))) >= 1.0
+    return moving, img_c2, sig_c2
+
+
+def _scroll_monitor(sct, monitor: dict, clicks: int) -> tuple[Image.Image, bool]:
+    """Прокручивает страницу на нужном мониторе и сообщает, сдвинулся ли экран."""
+    before_sig = screen_signature(grab_screen(sct, monitor))
+    old_x, old_y = pyautogui.position()
+    focus_x = int(monitor["left"] + monitor["width"] * 0.5)
+    focus_y = int(monitor["top"] + monitor["height"] * 0.5)
+    pyautogui.moveTo(focus_x, focus_y)
+    pyautogui.scroll(clicks)
+    pyautogui.moveTo(old_x, old_y)
+    _sleep_interruptible(1.0)
+    after_img = grab_screen(sct, monitor)
+    after_sig = screen_signature(after_img)
+    changed = float(np.mean(np.abs(after_sig - before_sig))) >= 0.3
+    return after_img, changed
+
+
+def trigger_page_reload(monitor: dict) -> None:
+    """Ставит фокус на окно на нужном мониторе (по безопасному левому краю) и нажимает F5."""
+    old_x, old_y = pyautogui.position()
+    focus_x = int(monitor["left"] + max(12, monitor["width"] * 0.015))
+    focus_y = int(monitor["top"] + monitor["height"] * 0.5)
+    pyautogui.click(focus_x, focus_y)
+    _sleep_interruptible(0.25)
+    pyautogui.press("f5")
+    pyautogui.moveTo(old_x, old_y)
+
+
+def enter_fullscreen(
+    sct,
+    monitor: dict,
+    idx: int,
+    client: OpenAI,
+    model_id: str,
+    auto_unload: bool,
+    save_debug: bool,
+    max_debug_files: int,
+    player_point: tuple[int, int] | None = None,
+    allow_hotkey_fallback: bool = True,
+) -> bool:
+    """Возвращает плеер в полноэкранный режим после запуска видео:
+    1) Наводит курсор на область плеера (без клика), чтобы показалась панель управления.
+    2) Ищет иконку полноэкранного режима ⛶ через Qwen3-VL и кликает по ней.
+    3) Если кнопка не найдена, но плеер гарантированно в фокусе (после клика Play/Resume),
+       использует безопасный фолбэк клавишей F."""
+    old_x, old_y = pyautogui.position()
+    hover_x, hover_y = (
+        player_point
+        if player_point is not None
+        else (
+            int(monitor["left"] + monitor["width"] * 0.5),
+            int(monitor["top"] + monitor["height"] * 0.5),
+        )
+    )
+    nudge_x = min(monitor["left"] + monitor["width"] - 5, hover_x + 14)
+
+    try:
+        # Проявляем скрытую панель управления плеера движением мыши без клика
+        pyautogui.moveTo(hover_x, hover_y)
+        _sleep_interruptible(0.15)
+        pyautogui.moveTo(nudge_x, hover_y)
+        _sleep_interruptible(0.55)
+        fs_img = grab_screen(sct, monitor)
+
+        t0 = time.time()
+        res = ask_ai_fullscreen(client, model_id, fs_img, temperature=0.0, auto_unload=auto_unload)
+        log(f"Post-F5 [полный экран] за {time.time() - t0:.2f} сек: {res}", kind="ai", monitor=idx)
+
+        action = str(res.get("action", "not_found")).strip().lower()
+        if action == "already_fullscreen":
+            log("Плеер уже развёрнут на весь экран.", kind="ok", monitor=idx)
+            return True
+
+        if action == "click_fullscreen":
+            coords = parse_bbox(res.get("bbox_2d"))
+            if coords is not None:
+                rx1, rx2 = sorted([coords[0], coords[2]])
+                ry1, ry2 = sorted([coords[1], coords[3]])
+                if (rx2 - rx1) <= 150.0 and (ry2 - ry1) <= 150.0:
+                    if save_debug:
+                        saved = save_debug_screenshot(
+                            fs_img, coords, "fullscreen", max_files=max_debug_files
+                        )
+                        log(f"Скриншот клика (fullscreen) сохранён: {saved}", kind="info", monitor=idx)
+                    click_x, click_y = bbox_to_click(coords, monitor)
+                    # Повторно будим панель на случай, если она успела скрыться за время ответа ИИ
+                    pyautogui.moveTo(hover_x, hover_y)
+                    _sleep_interruptible(0.25)
+                    pyautogui.click(click_x, click_y)
+                    log(f"Развернул плеер в полноэкранный режим в ({click_x}, {click_y})", kind="click", monitor=idx)
+                    _sleep_interruptible(0.6)
+                    return True
+                log(
+                    f"Слишком большая рамка для иконки полного экрана ({coords}) — пропускаю клик.",
+                    kind="warn",
+                    monitor=idx,
+                )
+
+        if allow_hotkey_fallback:
+            log("Кнопка ⛶ не найдена — пробую развернуть плеер клавишей F.", kind="info", monitor=idx)
+            pyautogui.press("f")
+            _sleep_interruptible(0.6)
+            return True
+
+        log("Кнопка полноэкранного режима не найдена — оставляю плеер в окне.", kind="info", monitor=idx)
+        return False
+    finally:
+        pyautogui.moveTo(old_x, old_y)
+
+
+def _try_click_post_reload(
+    sct,
+    monitor: dict,
+    idx: int,
+    img: Image.Image,
+    res: dict,
+    save_debug: bool,
+    max_debug_files: int,
+) -> tuple[bool, Image.Image, tuple[int, int] | None]:
+    """Кликает по кнопке «Продолжить с ...» или Play после F5 и проверяет запуск видео."""
+    answer = res.get("answer") or res.get("action")
+    if is_forbidden_answer(answer):
+        log(f"После F5 игнорирую кнопку отказа '{answer}'.", kind="warn", monitor=idx)
+        return False, img, None
+
+    coords = parse_bbox(res.get("bbox_2d"))
+    if coords is None:
+        log(f"После F5 некорректные координаты, не кликаю: {res.get('bbox_2d')}", kind="warn", monitor=idx)
+        return False, img, None
+
+    if save_debug:
+        saved = save_debug_screenshot(img, coords, answer, max_files=max_debug_files)
+        log(f"Скриншот клика (post-F5) сохранён: {saved}", kind="info", monitor=idx)
+
+    click_x, click_y = bbox_to_click(coords, monitor)
+    old_x, old_y = pyautogui.position()
+    pyautogui.click(click_x, click_y)
+    pyautogui.moveTo(old_x, old_y)
+    label = "Продолжить с метки" if res.get("action") == "click_resume" else "Play"
+    log(f"После F5 — кликнул [{label}] '{answer}' в ({click_x}, {click_y})", kind="click", monitor=idx)
+
+    moving, img_after, _ = _check_video_moving(sct, monitor, settle_wait=5.0)
+    if moving:
+        log("После F5 видео успешно запустилось.", kind="ok", monitor=idx)
+        return True, img_after, (click_x, click_y)
+    return False, img_after, (click_x, click_y)
+
+
+def recover_after_reload(
+    sct,
+    monitor: dict,
+    idx: int,
+    client: OpenAI,
+    model_id: str,
+    auto_unload: bool,
+    save_debug: bool,
+    max_debug_files: int,
+    auto_fullscreen: bool = True,
+) -> bool:
+    """Изолированный сценарий после F5:
+    1) Ждёт прогрузки страницы и проверяет, не пошло ли видео само.
+    2) Ищет плеер на текущем экране, затем в два этапа: сначала вниз (до 2 шагов),
+       если не найден или упёрлись в низ — наверх (до 4 шагов).
+    3) Приоритетно нажимает «Продолжить с ...», при её отсутствии — кнопку Play.
+    4) При auto_fullscreen=True разворачивает запущенный плеер обратно на весь экран."""
+    log("Обновляю страницу (F5) и жду загрузку плеера...", kind="warn", monitor=idx)
+    trigger_page_reload(monitor)
+
+    def maybe_fullscreen(point: tuple[int, int] | None, allow_hotkey: bool) -> None:
+        if auto_fullscreen:
+            enter_fullscreen(
+                sct=sct,
+                monitor=monitor,
+                idx=idx,
+                client=client,
+                model_id=model_id,
+                auto_unload=auto_unload,
+                save_debug=save_debug,
+                max_debug_files=max_debug_files,
+                player_point=point,
+                allow_hotkey_fallback=allow_hotkey,
+            )
+
+    moving, cur_img, _ = _check_video_moving(sct, monitor, settle_wait=8.0)
+    if moving:
+        log("После F5 видео запустилось само.", kind="ok", monitor=idx)
+        maybe_fullscreen(None, allow_hotkey=False)
+        return True
+
+    def inspect(img: Image.Image, stage_label: str, temp: float = 0.0) -> dict:
+        t0 = time.time()
+        res = ask_ai_post_reload(client, model_id, img, temperature=temp, auto_unload=auto_unload)
+        log(f"Post-F5 [{stage_label}] за {time.time() - t0:.2f} сек: {res}", kind="ai", monitor=idx)
+        return res
+
+    def handle_action(img: Image.Image, res: dict) -> str:
+        """Возвращает 'done', 'abort' или 'continue'."""
+        action = str(res.get("action", "not_found")).strip().lower()
+        if action == "playing":
+            log("После F5 плеер уже воспроизводит видео.", kind="ok", monitor=idx)
+            maybe_fullscreen(None, allow_hotkey=False)
+            return "done"
+        if action == "abort":
+            log("После F5 обнаружена заглушка/ошибка браузера — прекращаю поиск плеера.", kind="warn", monitor=idx)
+            return "abort"
+        if action in ("click_resume", "click_play"):
+            ok, img_next, pt = _try_click_post_reload(
+                sct, monitor, idx, img, res, save_debug, max_debug_files
+            )
+            if ok:
+                maybe_fullscreen(pt, allow_hotkey=True)
+                return "done"
+            # Один быстрый дожим на том же месте (напр. первый клик закрыл оверлей или убрал «Продолжить с...»)
+            log("После клика видео ещё не пошло — проверяю плеер ещё раз...", kind="warn", monitor=idx)
+            res2 = inspect(img_next, "повтор после клика", temp=0.2)
+            act2 = str(res2.get("action", "")).strip().lower()
+            if act2 == "playing":
+                log("После F5 плеер запустился.", kind="ok", monitor=idx)
+                maybe_fullscreen(pt, allow_hotkey=True)
+                return "done"
+            if act2 in ("click_resume", "click_play"):
+                ok2, _, pt2 = _try_click_post_reload(
+                    sct, monitor, idx, img_next, res2, save_debug, max_debug_files
+                )
+                if ok2:
+                    maybe_fullscreen(pt2 or pt, allow_hotkey=True)
+                    return "done"
+                return "abort"
+            return "abort"
+        return "continue"
+
+    # Шаг 0: проверяем экран сразу после перезагрузки без скролла
+    status = handle_action(cur_img, inspect(cur_img, "текущий экран"))
+    if status != "continue":
+        return status == "done"
+
+    # Этап 1: прокрутка вниз (до 2 шагов; если страница внизу и не двигается — сразу к этапу 2)
+    for step in range(1, 3):
+        cur_img, moved = _scroll_monitor(sct, monitor, clicks=-600)
+        if not moved:
+            log("Достигнут низ страницы — перехожу к поиску плеера наверху.", kind="info", monitor=idx)
+            break
+        status = handle_action(cur_img, inspect(cur_img, f"вниз {step}/2"))
+        if status != "continue":
+            return status == "done"
+
+    # Этап 2: прокрутка наверх (до 4 шагов, чтобы перекрыть и начальный сдвиг, и 2 шага вниз)
+    for step in range(1, 5):
+        cur_img, moved = _scroll_monitor(sct, monitor, clicks=700)
+        if not moved:
+            log("Достигнут верх страницы — плеер не найден.", kind="warn", monitor=idx)
+            break
+        status = handle_action(cur_img, inspect(cur_img, f"вверх {step}/4"))
+        if status != "continue":
+            return status == "done"
+
+    log("После F5 запустить плеер не удалось — продолжу наблюдение в обычном режиме.", kind="warn", monitor=idx)
+    return False
 
 
 # ════════════════════════════════════════════════════════════════
@@ -1080,9 +1585,15 @@ def run_session() -> None:
     max_click_attempts = cfg["max_click_attempts"]
     auto_unload = cfg["auto_unload"]
     recover_player_errors = cfg["recover_player_errors"]
+    stuck_reload_cycles = cfg["stuck_reload_cycles"]
+    auto_fullscreen_after_reload = cfg["auto_fullscreen_after_reload"]
+    fast_recheck_seconds = cfg["fast_recheck_seconds"]
+    keep_screen_awake = cfg["keep_screen_awake"]
+    save_log_file = cfg["save_log_file"]
     save_debug = cfg["save_debug_screenshots"]
     max_debug_files = cfg["max_debug_files"]
 
+    setup_file_logger(save_log_file, LOG_PATH)
     client = make_client(base_host)
 
     try:
@@ -1092,188 +1603,257 @@ def run_session() -> None:
         log("1. LM Studio → вкладка Developer → Status: Running", kind="warn")
         log("2. Порт сервера должен совпадать с base_host в настройках (у бота 1235, у LM Studio по умолчанию 1234)", kind="warn")
         log(f"3. Проверка в браузере: {base_host}/v1/models — должен показаться JSON", kind="info")
+        setup_file_logger(False)
         return
     except RuntimeError as e:
         log(str(e), kind="err")
         log("Скачай модель в LM Studio (Discover) или поправь model_id в настройках [S].", kind="warn")
+        setup_file_logger(False)
         return
 
     log(f"Подключено к LM Studio · модель: {model_id}", kind="ok")
 
-    with mss.MSS() as sct:
-        target_monitors = choose_monitors(sct)
-        preset_name = detect_preset_name(cfg)
-        log(f"Пресет: {preset_name} · пауза {check_interval} сек · окно движения {motion_sample_seconds} сек", kind="info")
-        log(f"Перепроверка статики: каждые {recheck_false_interval} сек · попыток клика: {max_click_attempts}", kind="info")
-        log(
-            f"Выгрузка в 0 МБ: {'вкл' if auto_unload else 'выкл'} · "
-            f"восстановление плеера: {'вкл' if recover_player_errors else 'выкл'} · "
-            f"debug-скриншоты: {'вкл' if save_debug else 'выкл'}",
-            kind="info",
-        )
-        log("Наблюдение запущено. Меню / настройки / выход: Ctrl+C.", kind="sleep")
-        print()
+    try:
+        with mss.MSS() as sct:
+            target_monitors = choose_monitors(sct)
+            preset_name = detect_preset_name(cfg)
+            fs_suffix = " + полный экран" if auto_fullscreen_after_reload else ""
+            f5_desc = f"через {stuck_reload_cycles} цикл.{fs_suffix}" if stuck_reload_cycles > 0 else "выкл"
+            log(f"Пресет: {preset_name} · пауза {check_interval} сек · быстрая перепроверка {min(check_interval, fast_recheck_seconds)} сек", kind="info")
+            log(f"Перепроверка статики: каждые {recheck_false_interval} сек · попыток клика: {max_click_attempts} · F5 при сбое: {f5_desc}", kind="info")
+            log(
+                f"Выгрузка в 0 МБ: {'вкл' if auto_unload else 'выкл'} · "
+                f"восстановление плеера: {'вкл' if recover_player_errors else 'выкл'} · "
+                f"не гасить экран: {'вкл' if keep_screen_awake else 'выкл'} · "
+                f"лог-файл: {'вкл' if save_log_file else 'выкл'}",
+                kind="info",
+            )
+            log("Наблюдение запущено. Меню / настройки / выход: Ctrl+C.", kind="sleep")
+            print()
 
-        last_false_sig = {idx: None for idx in target_monitors}
-        last_check_time = {idx: 0.0 for idx in target_monitors}
+            if keep_screen_awake:
+                set_keep_awake(True)
 
-        while True:
-            ai_used = False
-            try:
-                sigs_before = {
-                    idx: screen_signature(grab_screen(sct, sct.monitors[idx]))
-                    for idx in target_monitors
-                }
-                _sleep_interruptible(motion_sample_seconds)
+            last_false_sig = {idx: None for idx in target_monitors}
+            last_check_time = {idx: 0.0 for idx in target_monitors}
+            stuck_cycles = {idx: 0 for idx in target_monitors}
+            failed_error_btns: dict[int, list[str]] = {idx: [] for idx in target_monitors}
+            reload_attempts = {idx: 0 for idx in target_monitors}
+            fast_recheck_left = {idx: 0 for idx in target_monitors}
 
-                for idx in target_monitors:
-                    monitor = sct.monitors[idx]
-                    img_after = grab_screen(sct, monitor)
-                    sig_after = screen_signature(img_after)
+            while True:
+                ai_used = False
+                try:
+                    sigs_before = {
+                        idx: screen_signature(grab_screen(sct, sct.monitors[idx]))
+                        for idx in target_monitors
+                    }
+                    _sleep_interruptible(motion_sample_seconds)
 
-                    diff = float(np.mean(np.abs(sig_after - sigs_before[idx])))
+                    for idx in target_monitors:
+                        monitor = sct.monitors[idx]
+                        img_after = grab_screen(sct, monitor)
+                        sig_after = screen_signature(img_after)
 
-                    if diff < 1.0:
-                        is_recheck = False
-                        if last_false_sig[idx] is not None:
-                            same = float(np.mean(np.abs(sig_after - last_false_sig[idx]))) < 1.5
-                            if same:
-                                if (time.time() - last_check_time[idx]) < recheck_false_interval:
-                                    continue
-                                is_recheck = True
+                        diff = float(np.mean(np.abs(sig_after - sigs_before[idx])))
 
-                        current_img = img_after
-                        current_sig = sig_after
-                        failed_error_btn: str | None = None
-
-                        for attempt in range(1, max_click_attempts + 1):
-                            temp = 0.3 if (is_recheck or attempt > 1) else 0.0
-                            tag = f" (попытка {attempt}/{max_click_attempts})" if attempt > 1 else ""
-                            recheck_tag = " [перепроверка]" if is_recheck and attempt == 1 else ""
-                            log(f"Экран замер — проверяю через ИИ{recheck_tag}{tag}...", kind="ai", monitor=idx)
-
-                            t0 = time.time()
-                            last_check_time[idx] = t0
-                            ai_used = True
-
-                            result = ask_ai(
-                                client,
-                                model_id,
-                                current_img,
-                                temperature=temp,
-                                auto_unload=auto_unload,
-                                recover_player_errors=recover_player_errors,
-                                failed_button=failed_error_btn,
-                            )
-                            log(f"Ответ за {time.time() - t0:.2f} сек: {result}", kind="ai", monitor=idx)
-
-                            if result.get("found"):
-                                event_type = result.get("type", "check")
-                                coords = parse_bbox(result.get("bbox_2d"))
-                                if coords is None:
-                                    log(
-                                        f"Некорректные координаты вне 0..1000, не кликаю: {result.get('bbox_2d')}",
-                                        kind="warn",
-                                        monitor=idx,
-                                    )
-                                    if attempt < max_click_attempts:
+                        if diff < 1.0:
+                            is_recheck = False
+                            if last_false_sig[idx] is not None:
+                                if screens_similar(sig_after, last_false_sig[idx]):
+                                    if (time.time() - last_check_time[idx]) < recheck_false_interval:
                                         continue
-                                    last_false_sig[idx] = current_sig
-                                    break
+                                    is_recheck = True
 
-                                if is_forbidden_answer(result.get("answer")):
-                                    log(
-                                        f"Игнорирую кнопку отказа '{result.get('answer')}', не кликаю.",
-                                        kind="warn",
-                                        monitor=idx,
-                                    )
-                                    if attempt < max_click_attempts:
-                                        continue
-                                    last_false_sig[idx] = current_sig
-                                    break
+                            current_img = img_after
+                            current_sig = sig_after
+                            cycle_stuck = False
 
-                                coords, was_split = resolve_button_bbox(result, coords)
-                                if coords is None:
-                                    log(
-                                        f"Слишком широкая рамка для '{result.get('answer')}', не удалось разделить ряд — повторяю запрос.",
-                                        kind="warn",
-                                        monitor=idx,
-                                    )
-                                    if attempt < max_click_attempts:
-                                        continue
-                                    last_false_sig[idx] = current_sig
-                                    break
-                                if was_split:
-                                    log(
-                                        f"Модель обвела весь ряд — вырезал нужную кнопку '{result.get('answer')}': {coords}",
-                                        kind="warn",
-                                        monitor=idx,
-                                    )
+                            for attempt in range(1, max_click_attempts + 1):
+                                temp = 0.3 if (is_recheck or attempt > 1) else 0.0
+                                tag = f" (попытка {attempt}/{max_click_attempts})" if attempt > 1 else ""
+                                recheck_tag = " [перепроверка]" if is_recheck and attempt == 1 else ""
+                                log(f"Экран замер — проверяю через ИИ{recheck_tag}{tag}...", kind="ai", monitor=idx)
 
-                                if save_debug:
-                                    saved = save_debug_screenshot(
-                                        current_img,
-                                        coords,
-                                        result.get("answer"),
-                                        max_files=max_debug_files,
-                                    )
-                                    log(f"Скриншот клика сохранён: {saved}", kind="info", monitor=idx)
+                                t0 = time.time()
+                                last_check_time[idx] = t0
+                                ai_used = True
 
-                                click_x, click_y = bbox_to_click(coords, monitor)
-                                old_x, old_y = pyautogui.position()
-                                pyautogui.click(click_x, click_y)
-                                pyautogui.moveTo(old_x, old_y)
-                                action_prefix = "Ошибка плеера — кликнул" if event_type == "player_error" else "Кликнул"
-                                log(f"{action_prefix} по '{result.get('answer')}' в ({click_x}, {click_y})", kind="click", monitor=idx)
-                                last_false_sig[idx] = None
-
-                                # Даём плееру больше времени на переподключение и буферизацию при ошибке
-                                settle_wait = 5 if event_type == "player_error" else 2
-                                _sleep_interruptible(settle_wait)
-                                sig_c1 = screen_signature(grab_screen(sct, monitor))
-                                _sleep_interruptible(2)
-                                img_c2 = grab_screen(sct, monitor)
-                                sig_c2 = screen_signature(img_c2)
-                                if float(np.mean(np.abs(sig_c2 - sig_c1))) >= 1.0:
-                                    log("Видео пошло дальше.", kind="ok", monitor=idx)
-                                    break
-
-                                if event_type == "player_error" and result.get("answer"):
-                                    failed_error_btn = str(result.get("answer"))
-
-                                if attempt < max_click_attempts:
-                                    log("После клика экран всё ещё замер — пробую ещё раз...", kind="warn", monitor=idx)
-                                    current_img = img_c2
-                                    current_sig = sig_c2
-                                else:
-                                    log(
-                                        "После последней попытки экран всё ещё замер — проверю в следующем цикле.",
-                                        kind="warn",
-                                        monitor=idx,
-                                    )
-                            elif result.get("loading"):
-                                log(
-                                    "Плеер загружает серию (буферизация) — не вмешиваюсь, проверю в следующем цикле.",
-                                    kind="sleep",
-                                    monitor=idx,
+                                result = ask_ai(
+                                    client,
+                                    model_id,
+                                    current_img,
+                                    temperature=temp,
+                                    auto_unload=auto_unload,
+                                    recover_player_errors=recover_player_errors,
+                                    failed_buttons=failed_error_btns[idx],
                                 )
-                                last_false_sig[idx] = None
-                                break
-                            else:
-                                last_false_sig[idx] = current_sig
-                                break
-                    else:
-                        last_false_sig[idx] = None
+                                log(f"Ответ за {time.time() - t0:.2f} сек: {result}", kind="ai", monitor=idx)
 
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:
-                log(f"Ошибка цикла: {e}. Продолжаю работу через {check_interval} сек...", kind="err")
-            finally:
-                if auto_unload and ai_used:
-                    unload_model(base_host, model_id)
+                                if result.get("found"):
+                                    event_type = result.get("type", "check")
+                                    coords = parse_bbox(result.get("bbox_2d"))
+                                    if coords is None:
+                                        log(
+                                            f"Некорректные координаты вне 0..1000, не кликаю: {result.get('bbox_2d')}",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+                                        if attempt < max_click_attempts:
+                                            continue
+                                        last_false_sig[idx] = current_sig
+                                        break
 
-            _sleep_interruptible(check_interval)
+                                    if is_forbidden_answer(result.get("answer")):
+                                        log(
+                                            f"Игнорирую кнопку отказа '{result.get('answer')}', не кликаю.",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+                                        if attempt < max_click_attempts:
+                                            continue
+                                        last_false_sig[idx] = current_sig
+                                        break
+
+                                    coords, was_split = resolve_button_bbox(result, coords)
+                                    if coords is None:
+                                        log(
+                                            f"Не удалось безопасно сопоставить кнопку '{result.get('answer')}' с options {result.get('options')} — повторяю запрос.",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+                                        if attempt < max_click_attempts:
+                                            continue
+                                        last_false_sig[idx] = current_sig
+                                        break
+                                    if was_split:
+                                        log(
+                                            f"Модель обвела весь ряд — вырезал нужную кнопку '{result.get('answer')}': {coords}",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+
+                                    if save_debug:
+                                        saved = save_debug_screenshot(
+                                            current_img,
+                                            coords,
+                                            result.get("answer"),
+                                            max_files=max_debug_files,
+                                        )
+                                        log(f"Скриншот клика сохранён: {saved}", kind="info", monitor=idx)
+
+                                    click_x, click_y = bbox_to_click(coords, monitor)
+                                    old_x, old_y = pyautogui.position()
+                                    pyautogui.click(click_x, click_y)
+                                    pyautogui.moveTo(old_x, old_y)
+                                    action_prefix = "Ошибка плеера — кликнул" if event_type == "player_error" else "Кликнул"
+                                    log(f"{action_prefix} по '{result.get('answer')}' в ({click_x}, {click_y})", kind="click", monitor=idx)
+                                    last_false_sig[idx] = None
+
+                                    settle_wait = 5.0 if event_type == "player_error" else 2.0
+                                    moving, img_c2, sig_c2 = _check_video_moving(sct, monitor, settle_wait=settle_wait)
+                                    if moving:
+                                        log("Видео пошло дальше.", kind="ok", monitor=idx)
+                                        stuck_cycles[idx] = 0
+                                        failed_error_btns[idx].clear()
+                                        fast_recheck_left[idx] = FAST_RECHECK_CYCLES
+                                        break
+
+                                    if event_type == "player_error" and result.get("answer"):
+                                        btn_name = str(result.get("answer")).strip()
+                                        if btn_name and btn_name not in failed_error_btns[idx]:
+                                            failed_error_btns[idx].append(btn_name)
+
+                                    if attempt < max_click_attempts:
+                                        log("После клика экран всё ещё замер — пробую ещё раз...", kind="warn", monitor=idx)
+                                        current_img = img_c2
+                                        current_sig = sig_c2
+                                    else:
+                                        log(
+                                            "После последней попытки экран всё ещё замер — проверю в следующем цикле.",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+                                        if event_type == "player_error":
+                                            cycle_stuck = True
+                                elif result.get("loading"):
+                                    log(
+                                        "Плеер загружает серию (буферизация) — не вмешиваюсь, проверю в следующем цикле.",
+                                        kind="sleep",
+                                        monitor=idx,
+                                    )
+                                    last_false_sig[idx] = None
+                                    cycle_stuck = True
+                                    break
+                                else:
+                                    last_false_sig[idx] = current_sig
+                                    stuck_cycles[idx] = 0
+                                    break
+
+                            if cycle_stuck:
+                                stuck_cycles[idx] += 1
+                                if (
+                                    recover_player_errors
+                                    and stuck_reload_cycles > 0
+                                    and stuck_cycles[idx] >= stuck_reload_cycles
+                                ):
+                                    if reload_attempts[idx] < MAX_RELOADS_PER_STUCK:
+                                        reload_attempts[idx] += 1
+                                        log(
+                                            f"Сбой/буферизация {stuck_cycles[idx]} цикла подряд — запускаю восстановление через F5 ({reload_attempts[idx]}/{MAX_RELOADS_PER_STUCK}).",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+                                        stuck_cycles[idx] = 0
+                                        failed_error_btns[idx].clear()
+                                        ai_used = True
+                                        recovered = recover_after_reload(
+                                            sct=sct,
+                                            monitor=monitor,
+                                            idx=idx,
+                                            client=client,
+                                            model_id=model_id,
+                                            auto_unload=auto_unload,
+                                            save_debug=save_debug,
+                                            max_debug_files=max_debug_files,
+                                            auto_fullscreen=auto_fullscreen_after_reload,
+                                        )
+                                        fast_recheck_left[idx] = FAST_RECHECK_CYCLES
+                                        if recovered:
+                                            last_false_sig[idx] = None
+                                    else:
+                                        log(
+                                            f"Лимит перезагрузок F5 ({MAX_RELOADS_PER_STUCK}) исчерпан — жду восстановления сети/плеера.",
+                                            kind="warn",
+                                            monitor=idx,
+                                        )
+                        else:
+                            # Экран нормально движется — сбрасываем все счётчики зависаний
+                            last_false_sig[idx] = None
+                            stuck_cycles[idx] = 0
+                            failed_error_btns[idx].clear()
+                            reload_attempts[idx] = 0
+
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:
+                    log(f"Ошибка цикла: {e}. Продолжаю работу через {check_interval} сек...", kind="err")
+                finally:
+                    if auto_unload and ai_used:
+                        unload_model(base_host, model_id)
+
+                if any(fast_recheck_left[idx] > 0 for idx in target_monitors):
+                    for idx in target_monitors:
+                        if fast_recheck_left[idx] > 0:
+                            fast_recheck_left[idx] -= 1
+                    sleep_for = min(check_interval, fast_recheck_seconds)
+                else:
+                    sleep_for = check_interval
+
+                _sleep_interruptible(sleep_for)
+    finally:
+        set_keep_awake(False)
+        setup_file_logger(False)
 
 
 def parse_action(raw: str) -> str:
