@@ -12,9 +12,10 @@ def test_parse_monitor_choice():
 
 
 def test_parse_ai_response_clean_and_think():
-    raw = '<think>проверяю экран</think>\n{"found": true, "answer": "51", "bbox_2d": [100, 200, 300, 400]}'
+    raw = '<think>проверяю экран</think>\n{"found": true, "type": "check", "answer": "51", "bbox_2d": [100, 200, 300, 400]}'
     assert nezuko.parse_ai_response(raw) == {
         "found": True,
+        "type": "check",
         "answer": "51",
         "bbox_2d": [100, 200, 300, 400],
     }
@@ -37,6 +38,52 @@ def test_parse_bbox_and_click_coords():
     assert nezuko.parse_bbox([-5, 10, 20, 30]) is None
     assert nezuko.parse_bbox(["x", 0, 10, 10]) is None
     assert nezuko.parse_bbox([1, 2, 3]) is None
+
+
+def test_resolve_button_bbox_check_and_player_error():
+    # Проверка с числами: модель обвела весь ряд -> делим и выбираем кнопку 1 ('79')
+    res_row = {
+        "found": True,
+        "type": "check",
+        "answer": "79",
+        "options": ["79", "71", "97", "39"],
+        "bbox_2d": [324, 560, 628, 628],
+    }
+    fixed, was_split = nezuko.resolve_button_bbox(res_row, [324.0, 560.0, 628.0, 628.0])
+    assert was_split is True
+    assert fixed == [324.0, 560.0, 400.0, 628.0]
+
+    # Ошибка плеера: широкая кнопка "Переподключиться" НЕ должна разрезаться
+    res_err = {
+        "found": True,
+        "type": "player_error",
+        "answer": "Переподключиться",
+        "options": ["Переподключиться", "Выйти из полноэкранного режима"],
+        "bbox_2d": [350, 520, 650, 580],
+    }
+    same, err_split = nezuko.resolve_button_bbox(res_err, [350.0, 520.0, 650.0, 580.0])
+    assert err_split is False
+    assert same == [350.0, 520.0, 650.0, 580.0]
+
+
+def test_build_prompt_modes():
+    p_check = nezuko.build_prompt(recover_player_errors=False)
+    assert "player_error" not in p_check
+
+    p_full = nezuko.build_prompt(recover_player_errors=True)
+    assert "player_error" in p_full
+    assert '"loading": true' in p_full
+    assert "Переподключиться" in p_full
+
+    p_retry = nezuko.build_prompt(recover_player_errors=True, failed_button="Повторить")
+    assert 'предыдущий клик по кнопке "Повторить"' in p_retry
+    assert '"loading": true' in p_retry
+
+
+def test_parse_ai_response_loading():
+    raw = '{"found": false, "loading": true}'
+    parsed = nezuko.parse_ai_response(raw)
+    assert parsed == {"found": False, "loading": True}
 
 
 def test_cleanup_debug_screenshots(tmp_path):
@@ -71,6 +118,7 @@ def test_load_config_merges_and_validates(tmp_path):
                 "base_host": "http://localhost:1234/",
                 "check_interval": 300,
                 "auto_unload": False,
+                "recover_player_errors": False,
                 "max_debug_files": -5,
                 "model_id": "",
             }
@@ -82,6 +130,7 @@ def test_load_config_merges_and_validates(tmp_path):
     assert cfg["base_host"] == "http://localhost:1234"
     assert cfg["check_interval"] == 300
     assert cfg["auto_unload"] is False
+    assert cfg["recover_player_errors"] is False
     assert cfg["max_debug_files"] == 0
     assert cfg["model_id"] == nezuko.DEFAULT_CONFIG["model_id"]
     assert cfg["recheck_false_interval"] == 900
@@ -130,6 +179,7 @@ def test_parse_setting_input_and_presets(tmp_path):
     assert nezuko.parse_setting_input("check_interval", "abc")[0] is False
     assert nezuko.parse_setting_input("max_debug_files", "0") == (True, 0)
     assert nezuko.parse_setting_input("auto_unload", "нет") == (True, False)
+    assert nezuko.parse_setting_input("recover_player_errors", "выкл") == (True, False)
     assert nezuko.parse_setting_input("base_host", "http://127.0.0.1:1234/") == (
         True,
         "http://127.0.0.1:1234",
