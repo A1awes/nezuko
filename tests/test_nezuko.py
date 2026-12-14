@@ -542,3 +542,34 @@ def test_recover_after_reload_waits_when_player_loading():
     assert ok is True
     assert scrolls == []
     assert len(clicks) == 2
+
+
+def test_detect_spinner_motion():
+    base = np.full((90, 160), 100, dtype=np.int16)
+    # Статичный кадр -> False
+    assert nezuko.detect_spinner_motion(base, base.copy()) is False
+
+    # Компактный спиннер в области плеера (левый-центр, как в оконном режиме) -> True
+    with_spinner = base.copy()
+    with_spinner[40:48, 55:63] = 140
+    assert float(np.mean(np.abs(with_spinner - base))) < 1.0
+    assert nezuko.detect_spinner_motion(base, with_spinner) is True
+
+    # Часы в правом нижнем углу -> False (вне зоны плеера)
+    with_clock = base.copy()
+    with_clock[82:88, 145:158] = 160
+    assert nezuko.detect_spinner_motion(base, with_clock) is False
+
+    # Слишком широкое изменение по всему экрану -> False
+    wide_change = base.copy()
+    wide_change[30:35, 30:110] = 130
+    assert nezuko.detect_spinner_motion(base, wide_change) is False
+
+
+def test_prompts_forbid_episode_bar_and_handle_offline():
+    p_check = nezuko.build_prompt(recover_player_errors=False)
+    assert "номеров серий" in p_check
+
+    p_full = nezuko.build_prompt(recover_player_errors=True)
+    assert "номеров серий" in p_full
+    assert '"offline": true' in p_full
