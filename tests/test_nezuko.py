@@ -40,18 +40,51 @@ def test_parse_bbox_and_click_coords():
     assert nezuko.parse_bbox([1, 2, 3]) is None
 
 
-def test_resolve_button_bbox_check_and_player_error():
-    # Проверка с числами: модель обвела весь ряд -> делим и выбираем кнопку 1 ('79')
+def test_resolve_button_bbox_check_continue_and_player_error():
+    # Проверка с числами: модель обвела весь ряд -> делим (сравнение по цифрам) и берём кнопку 1 ('79')
     res_row = {
         "found": True,
         "type": "check",
-        "answer": "79",
-        "options": ["79", "71", "97", "39"],
+        "answer": " 79 ",
+        "options": ['"79"', "71", "97", "39"],
         "bbox_2d": [324, 560, 628, 628],
     }
     fixed, was_split = nezuko.resolve_button_bbox(res_row, [324.0, 560.0, 628.0, 628.0])
     assert was_split is True
     assert fixed == [324.0, 560.0, 400.0, 628.0]
+
+    # Проверка с числами: широкая рамка, но числа нет в options -> None (не кликать в пустоту)
+    res_bad_row = {
+        "found": True,
+        "type": "check",
+        "answer": "79",
+        "options": ["11", "22", "33", "44"],
+        "bbox_2d": [324, 560, 628, 628],
+    }
+    assert nezuko.resolve_button_bbox(res_bad_row, [324.0, 560.0, 628.0, 628.0]) == (None, False)
+
+    # Проверка без чисел ("Продолжить просмотр"): широкая кнопка НЕ должна резаться или блокироваться
+    res_cont = {
+        "found": True,
+        "type": "continue",
+        "answer": "Продолжить просмотр",
+        "bbox_2d": [460, 560, 790, 660],
+    }
+    same_c, split_c = nezuko.resolve_button_bbox(res_cont, [460.0, 560.0, 790.0, 660.0])
+    assert split_c is False
+    assert same_c == [460.0, 560.0, 790.0, 660.0]
+
+    # Даже если модель ошибочно поставила type="check" на текстовую кнопку "Продолжить просмотр" — пропускаем
+    res_cont_mis = {
+        "found": True,
+        "type": "check",
+        "answer": "Продолжить просмотр",
+        "bbox_2d": [460, 560, 790, 660],
+    }
+    assert nezuko.resolve_button_bbox(res_cont_mis, [460.0, 560.0, 790.0, 660.0]) == (
+        [460.0, 560.0, 790.0, 660.0],
+        False,
+    )
 
     # Ошибка плеера: широкая кнопка "Переподключиться" НЕ должна разрезаться
     res_err = {
@@ -66,12 +99,23 @@ def test_resolve_button_bbox_check_and_player_error():
     assert same == [350.0, 520.0, 650.0, 580.0]
 
 
+def test_is_forbidden_answer():
+    assert nezuko.is_forbidden_answer("Хватит на сегодня") is True
+    assert nezuko.is_forbidden_answer("  хватит на сегодня ") is True
+    assert nezuko.is_forbidden_answer("Продолжить просмотр") is False
+    assert nezuko.is_forbidden_answer("51") is False
+
+
 def test_build_prompt_modes():
     p_check = nezuko.build_prompt(recover_player_errors=False)
     assert "player_error" not in p_check
+    assert '"type": "continue"' in p_check
+    assert "Продолжить просмотр" in p_check
 
     p_full = nezuko.build_prompt(recover_player_errors=True)
     assert "player_error" in p_full
+    assert '"type": "continue"' in p_full
+    assert "Продолжить просмотр" in p_full
     assert '"loading": true' in p_full
     assert "Переподключиться" in p_full
 
