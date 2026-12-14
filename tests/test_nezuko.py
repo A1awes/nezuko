@@ -149,6 +149,7 @@ def test_build_prompt_modes_and_post_reload():
     assert "player_error" in p_full
     assert '"type": "continue"' in p_full
     assert '"loading": true' in p_full
+    assert "замершим кадром серии" in p_full
 
     p_retry = nezuko.build_prompt(
         recover_player_errors=True,
