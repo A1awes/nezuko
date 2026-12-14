@@ -421,13 +421,13 @@ def test_recover_after_reload_two_stage_scroll_and_resume():
         )
 
     assert ok is True
-    assert f5_pressed == ["f5"]
+    # После клика по "Продолжить с 44:31" плеер в фокусе -> сразу разворачивается клавишей F
+    assert f5_pressed == ["f5", "f"]
     # Были попытки скролла вниз (-600, -600 -> низ), затем наверх (+700)
     assert scrolls == [-600, -600, 700]
-    # 1-й клик — фокус перед F5, 2-й — "Продолжить с 44:31", 3-й — кнопка полного экрана ⛶
-    assert len(clicks) == 3
+    # 1-й клик — фокус перед F5, 2-й — "Продолжить с 44:31" (без рискованного клика по PiP/чату)
+    assert len(clicks) == 2
     assert clicks[1] == (int(0.51 * 1920), int(0.605 * 1080))
-    assert clicks[2] == (int(0.94 * 1920), int(0.905 * 1080))
 
 
 def test_enter_fullscreen_hotkey_fallback_and_already_fullscreen():
@@ -462,7 +462,7 @@ def test_enter_fullscreen_hotkey_fallback_and_already_fullscreen():
     assert clicks == []
     assert pressed == ["f"]
 
-    # Уже в полном экране — не кликает и не жмёт F (чтобы не выйти из полного экрана!)
+    # При автозапуске без клика (allow_hotkey_fallback=False) и already_fullscreen — не кликает и не жмёт F
     pressed.clear()
     with (
         mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
@@ -483,7 +483,7 @@ def test_enter_fullscreen_hotkey_fallback_and_already_fullscreen():
             save_debug=False,
             max_debug_files=0,
             player_point=(960, 540),
-            allow_hotkey_fallback=True,
+            allow_hotkey_fallback=False,
         )
     assert ok_fs is True
     assert clicks == []
@@ -637,7 +637,9 @@ def test_enter_fullscreen_rejects_center_screen_and_checks_prompt():
     clicks = []
     pressed = []
 
-    # Модель вернула центр экрана (cy=450 < 550) -> клик отклонён, сработал фолбэк F
+    assert "виджет чата" in nezuko.PROMPT_FULLSCREEN
+
+    # В vision-режиме (allow_hotkey_fallback=False) модель вернула центр экрана (cy=450 < 550) -> клик отклонён
     with (
         mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
         mock.patch.object(nezuko, "grab_screen", lambda sct, mon: frame),
@@ -661,8 +663,8 @@ def test_enter_fullscreen_rejects_center_screen_and_checks_prompt():
             save_debug=False,
             max_debug_files=0,
             player_point=(960, 540),
-            allow_hotkey_fallback=True,
+            allow_hotkey_fallback=False,
         )
-    assert ok is True
+    assert ok is False
     assert clicks == []
-    assert pressed == ["f"]
+    assert pressed == []
