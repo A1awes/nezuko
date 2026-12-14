@@ -44,7 +44,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -217,13 +217,16 @@ PROMPT_POST_RELOAD = """Страницу с видеоплеером тольк�
    Выбери кнопку Play (или "Повторить"). Верни:
    {"action": "click_play", "answer": "Play", "bbox_2d": [x1, y1, x2, y2]}
 
-3) Если видеоплеер виден и видео уже воспроизводится (нет центральной кнопки Play и нет сообщения об ошибке):
+3) Если видеоплеер виден И видео уже воспроизводится (идёт кадр серии, НЕТ центральной кнопки Play, НЕТ кнопки "Продолжить с ...", НЕТ ошибки и НЕТ спиннера загрузки):
    {"action": "playing"}
 
-4) Если на экране системная ошибка браузера ("Нет подключения к интернету", ERR_...), проверка Cloudflare/капча входа или совсем посторонняя страница без сайта с видео:
+4) Если страница или сам плеер ещё прогружаются (виден спиннер/колёсико загрузки внутри плеера, но кнопок Play / "Продолжить с ..." ещё нет):
+   {"action": "loading"}
+
+5) Если на экране системная ошибка браузера ("Нет подключения к интернету", ERR_...), проверка Cloudflare/капча входа или совсем посторонняя страница без сайта с видео:
    {"action": "abort"}
 
-5) Если основного видеоплеера на видимой части страницы сейчас НЕТ (он уехал выше или ниже при прокрутке):
+6) Если основного видеоплеера на видимой части страницы сейчас НЕТ (он уехал выше или ниже при прокрутке):
    {"action": "not_found"}
 
 Координаты bbox_2d строго в шкале от 0 до 1000. Не пиши ничего, кроме валидного JSON."""
@@ -1262,7 +1265,9 @@ def _scroll_monitor(sct, monitor: dict, clicks: int) -> tuple[Image.Image, bool]
     """Прокручивает страницу на нужном мониторе и сообщает, сдвинулся ли экран."""
     before_sig = screen_signature(grab_screen(sct, monitor))
     old_x, old_y = pyautogui.position()
-    focus_x = int(monitor["left"] + monitor["width"] * 0.5)
+    # Ставим курсор в левую-среднюю область (25% ширины), чтобы не скроллить
+    # правую боковую панель со списком серий или открытое справа окно консоли
+    focus_x = int(monitor["left"] + monitor["width"] * 0.25)
     focus_y = int(monitor["top"] + monitor["height"] * 0.5)
     pyautogui.moveTo(focus_x, focus_y)
     pyautogui.scroll(clicks)
@@ -1272,6 +1277,23 @@ def _scroll_monitor(sct, monitor: dict, clicks: int) -> tuple[Image.Image, bool]
     after_sig = screen_signature(after_img)
     changed = float(np.mean(np.abs(after_sig - before_sig))) >= 0.3
     return after_img, changed
+
+
+def _wait_page_settled(sct, monitor: dict, initial_wait: float = 6.0, extra_checks: int = 2) -> Image.Image:
+    """Ждёт завершения отрисовки страницы после F5, чтобы не принимать прогрузку
+    элементов сайта или прыжок скролла за автозапуск видео."""
+    _sleep_interruptible(initial_wait)
+    prev_img = grab_screen(sct, monitor)
+    prev_sig = screen_signature(prev_img)
+    for _ in range(extra_checks):
+        _sleep_interruptible(2.0)
+        cur_img = grab_screen(sct, monitor)
+        cur_sig = screen_signature(cur_img)
+        if float(np.mean(np.abs(cur_sig - prev_sig))) < 1.0:
+            return cur_img
+        prev_img = cur_img
+        prev_sig = cur_sig
+    return prev_img
 
 
 def trigger_page_reload(monitor: dict) -> None:
@@ -1417,9 +1439,9 @@ def recover_after_reload(
     auto_fullscreen: bool = True,
 ) -> bool:
     """Изолированный сценарий после F5:
-    1) Ждёт прогрузки страницы и проверяет, не пошло ли видео само.
-    2) Ищет плеер на текущем экране, затем в два этапа: сначала вниз (до 2 шагов),
-       если не найден или упёрлись в низ — наверх (до 4 шагов).
+    1) Ждёт стабилизации отрисовки страницы и всегда проверяет экран через ИИ.
+    2) Ищет плеер на текущем экране, затем в два этапа: сначала вниз (до 3 шагов),
+       если не найден или упёрлись в низ — наверх (до 6 шагов).
     3) Приоритетно нажимает «Продолжить с ...», при её отсутствии — кнопку Play.
     4) При auto_fullscreen=True разворачивает запущенный плеер обратно на весь экран."""
     log("Обновляю страницу (F5) и жду загрузку плеера...", kind="warn", monitor=idx)
@@ -1440,11 +1462,7 @@ def recover_after_reload(
                 allow_hotkey_fallback=allow_hotkey,
             )
 
-    moving, cur_img, _ = _check_video_moving(sct, monitor, settle_wait=8.0)
-    if moving:
-        log("После F5 видео запустилось само.", kind="ok", monitor=idx)
-        maybe_fullscreen(None, allow_hotkey=False)
-        return True
+    cur_img = _wait_page_settled(sct, monitor, initial_wait=6.0, extra_checks=2)
 
     def inspect(img: Image.Image, stage_label: str, temp: float = 0.0) -> dict:
         t0 = time.time()
@@ -1452,9 +1470,27 @@ def recover_after_reload(
         log(f"Post-F5 [{stage_label}] за {time.time() - t0:.2f} сек: {res}", kind="ai", monitor=idx)
         return res
 
-    def handle_action(img: Image.Image, res: dict) -> str:
+    def handle_action(img: Image.Image, res: dict, stage_label: str) -> str:
         """Возвращает 'done', 'abort' или 'continue'."""
         action = str(res.get("action", "not_found")).strip().lower()
+        if action == "loading":
+            # Плеер уже в кадре, но догружается — ждём на месте, не уходя скроллом
+            for wait_try in range(1, 3):
+                log(
+                    f"После F5 плеер ещё прогружается — жду 4 сек ({wait_try}/2)...",
+                    kind="info",
+                    monitor=idx,
+                )
+                _sleep_interruptible(4.0)
+                img = grab_screen(sct, monitor)
+                res = inspect(img, f"{stage_label} · ожидание {wait_try}/2")
+                action = str(res.get("action", "not_found")).strip().lower()
+                if action != "loading":
+                    break
+            if action == "loading":
+                log("Плеер всё ещё прогружается — проверю в следующем цикле.", kind="sleep", monitor=idx)
+                return "abort"
+
         if action == "playing":
             log("После F5 плеер уже воспроизводит видео.", kind="ok", monitor=idx)
             maybe_fullscreen(None, allow_hotkey=False)
@@ -1488,28 +1524,30 @@ def recover_after_reload(
             return "abort"
         return "continue"
 
-    # Шаг 0: проверяем экран сразу после перезагрузки без скролла
-    status = handle_action(cur_img, inspect(cur_img, "текущий экран"))
+    # Шаг 0: проверяем экран сразу после загрузки страницы через ИИ (без ложного авто-выхода по diff)
+    status = handle_action(cur_img, inspect(cur_img, "текущий экран"), "текущий экран")
     if status != "continue":
         return status == "done"
 
-    # Этап 1: прокрутка вниз (до 2 шагов; если страница внизу и не двигается — сразу к этапу 2)
-    for step in range(1, 3):
+    # Этап 1: прокрутка вниз (до 3 шагов; если страница внизу и не двигается — сразу к этапу 2)
+    for step in range(1, 4):
         cur_img, moved = _scroll_monitor(sct, monitor, clicks=-600)
         if not moved:
             log("Достигнут низ страницы — перехожу к поиску плеера наверху.", kind="info", monitor=idx)
             break
-        status = handle_action(cur_img, inspect(cur_img, f"вниз {step}/2"))
+        lbl = f"вниз {step}/3"
+        status = handle_action(cur_img, inspect(cur_img, lbl), lbl)
         if status != "continue":
             return status == "done"
 
-    # Этап 2: прокрутка наверх (до 4 шагов, чтобы перекрыть и начальный сдвиг, и 2 шага вниз)
-    for step in range(1, 5):
+    # Этап 2: прокрутка наверх (до 6 шагов, чтобы перекрыть и начальный сдвиг, и этап вниз)
+    for step in range(1, 7):
         cur_img, moved = _scroll_monitor(sct, monitor, clicks=700)
         if not moved:
             log("Достигнут верх страницы — плеер не найден.", kind="warn", monitor=idx)
             break
-        status = handle_action(cur_img, inspect(cur_img, f"вверх {step}/4"))
+        lbl = f"вверх {step}/6"
+        status = handle_action(cur_img, inspect(cur_img, lbl), lbl)
         if status != "continue":
             return status == "done"
 
