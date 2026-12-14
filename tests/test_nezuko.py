@@ -1,4 +1,8 @@
 import json
+from unittest import mock
+
+import numpy as np
+from PIL import Image
 
 import nezuko
 
@@ -53,15 +57,28 @@ def test_resolve_button_bbox_check_continue_and_player_error():
     assert was_split is True
     assert fixed == [324.0, 560.0, 400.0, 628.0]
 
-    # Проверка с числами: широкая рамка, но числа нет в options -> None (не кликать в пустоту)
-    res_bad_row = {
+    # Проверка с числами: узкая рамка, но числа НЕТ в options -> None (защита от галлюцинаций 4B)
+    res_hallucinated = {
         "found": True,
         "type": "check",
-        "answer": "79",
+        "answer": "99",
         "options": ["11", "22", "33", "44"],
-        "bbox_2d": [324, 560, 628, 628],
+        "bbox_2d": [324, 560, 400, 628],
     }
-    assert nezuko.resolve_button_bbox(res_bad_row, [324.0, 560.0, 628.0, 628.0]) == (None, False)
+    assert nezuko.resolve_button_bbox(res_hallucinated, [324.0, 560.0, 400.0, 628.0]) == (None, False)
+
+    # Проверка с числами: нормальная узкая рамка и число есть в options -> пропускаем как есть
+    res_ok_narrow = {
+        "found": True,
+        "type": "check",
+        "answer": "45",
+        "options": ["41", "25", "54", "45"],
+        "bbox_2d": [560, 517, 638, 590],
+    }
+    assert nezuko.resolve_button_bbox(res_ok_narrow, [560.0, 517.0, 638.0, 590.0]) == (
+        [560.0, 517.0, 638.0, 590.0],
+        False,
+    )
 
     # Проверка без чисел ("Продолжить просмотр"): широкая кнопка НЕ должна резаться или блокироваться
     res_cont = {
@@ -99,6 +116,22 @@ def test_resolve_button_bbox_check_continue_and_player_error():
     assert same == [350.0, 520.0, 650.0, 580.0]
 
 
+def test_screens_similar_blocks():
+    base = np.full((90, 160), 20, dtype=np.int16)
+    assert nezuko.screens_similar(base, base.copy()) is True
+
+    # 1 маленький угловой блок изменился (например, часы) -> кадр всё ещё считается тем же
+    clock_only = base.copy()
+    clock_only[0:10, 145:160] = 60
+    assert nezuko.screens_similar(base, clock_only) is True
+
+    # Тёмное всплывающее окно в центре (перекрывает >= 2 блока, но среднее по всему экрану < 1.5) -> кэш сбрасывается!
+    dark_modal = base.copy()
+    dark_modal[25:65, 50:110] = 28
+    assert float(np.mean(np.abs(dark_modal - base))) < 1.5
+    assert nezuko.screens_similar(base, dark_modal) is False
+
+
 def test_is_forbidden_answer():
     assert nezuko.is_forbidden_answer("Хватит на сегодня") is True
     assert nezuko.is_forbidden_answer("  хватит на сегодня ") is True
@@ -106,7 +139,7 @@ def test_is_forbidden_answer():
     assert nezuko.is_forbidden_answer("51") is False
 
 
-def test_build_prompt_modes():
+def test_build_prompt_modes_and_post_reload():
     p_check = nezuko.build_prompt(recover_player_errors=False)
     assert "player_error" not in p_check
     assert '"type": "continue"' in p_check
@@ -115,19 +148,47 @@ def test_build_prompt_modes():
     p_full = nezuko.build_prompt(recover_player_errors=True)
     assert "player_error" in p_full
     assert '"type": "continue"' in p_full
-    assert "Продолжить просмотр" in p_full
     assert '"loading": true' in p_full
-    assert "Переподключиться" in p_full
 
-    p_retry = nezuko.build_prompt(recover_player_errors=True, failed_button="Повторить")
-    assert 'предыдущий клик по кнопке "Повторить"' in p_retry
+    p_retry = nezuko.build_prompt(
+        recover_player_errors=True,
+        failed_buttons=["Повторить", "Выйти из полноэкранного режима"],
+    )
+    assert '"Повторить"' in p_retry
+    assert '"Выйти из полноэкранного режима"' in p_retry
     assert '"loading": true' in p_retry
+
+    # Проверяем приоритеты post-reload промпта
+    assert "click_resume" in nezuko.PROMPT_POST_RELOAD
+    assert "click_play" in nezuko.PROMPT_POST_RELOAD
+    assert "Продолжить с" in nezuko.PROMPT_POST_RELOAD
+    assert "not_found" in nezuko.PROMPT_POST_RELOAD
+    assert "abort" in nezuko.PROMPT_POST_RELOAD
+
+    # Проверяем промпт возврата в полноэкранный режим
+    assert "click_fullscreen" in nezuko.PROMPT_FULLSCREEN
+    assert "already_fullscreen" in nezuko.PROMPT_FULLSCREEN
+    assert "not_found" in nezuko.PROMPT_FULLSCREEN
 
 
 def test_parse_ai_response_loading():
     raw = '{"found": false, "loading": true}'
     parsed = nezuko.parse_ai_response(raw)
     assert parsed == {"found": False, "loading": True}
+
+
+def test_file_logger_writes_plain_text(tmp_path):
+    log_file = tmp_path / "nezuko.log"
+    nezuko.setup_file_logger(True, str(log_file))
+    try:
+        nezuko.log("Тестовое событие", kind="ok", monitor=1)
+    finally:
+        nezuko.setup_file_logger(False)
+
+    content = log_file.read_text(encoding="utf-8")
+    assert "[M1]" in content
+    assert "Тестовое событие" in content
+    assert "\x1b[" not in content
 
 
 def test_cleanup_debug_screenshots(tmp_path):
@@ -163,6 +224,11 @@ def test_load_config_merges_and_validates(tmp_path):
                 "check_interval": 300,
                 "auto_unload": False,
                 "recover_player_errors": False,
+                "stuck_reload_cycles": 0,
+                "auto_fullscreen_after_reload": False,
+                "fast_recheck_seconds": 2,
+                "keep_screen_awake": False,
+                "save_log_file": False,
                 "max_debug_files": -5,
                 "model_id": "",
             }
@@ -175,6 +241,11 @@ def test_load_config_merges_and_validates(tmp_path):
     assert cfg["check_interval"] == 300
     assert cfg["auto_unload"] is False
     assert cfg["recover_player_errors"] is False
+    assert cfg["stuck_reload_cycles"] == 0
+    assert cfg["auto_fullscreen_after_reload"] is False
+    assert cfg["fast_recheck_seconds"] == 5
+    assert cfg["keep_screen_awake"] is False
+    assert cfg["save_log_file"] is False
     assert cfg["max_debug_files"] == 0
     assert cfg["model_id"] == nezuko.DEFAULT_CONFIG["model_id"]
     assert cfg["recheck_false_interval"] == 900
@@ -222,8 +293,14 @@ def test_parse_setting_input_and_presets(tmp_path):
     assert nezuko.parse_setting_input("check_interval", "0")[0] is False
     assert nezuko.parse_setting_input("check_interval", "abc")[0] is False
     assert nezuko.parse_setting_input("max_debug_files", "0") == (True, 0)
+    assert nezuko.parse_setting_input("stuck_reload_cycles", "0") == (True, 0)
+    assert nezuko.parse_setting_input("auto_fullscreen_after_reload", "да") == (True, True)
+    assert nezuko.parse_setting_input("fast_recheck_seconds", "3")[0] is False
+    assert nezuko.parse_setting_input("fast_recheck_seconds", "20") == (True, 20)
     assert nezuko.parse_setting_input("auto_unload", "нет") == (True, False)
     assert nezuko.parse_setting_input("recover_player_errors", "выкл") == (True, False)
+    assert nezuko.parse_setting_input("keep_screen_awake", "нет") == (True, False)
+    assert nezuko.parse_setting_input("save_log_file", "да") == (True, True)
     assert nezuko.parse_setting_input("base_host", "http://127.0.0.1:1234/") == (
         True,
         "http://127.0.0.1:1234",
@@ -262,3 +339,146 @@ def test_format_monitors_summary():
 def test_sleep_interruptible_zero():
     nezuko._sleep_interruptible(0)
     nezuko._sleep_interruptible(0.01)
+
+
+def test_set_keep_awake_safe():
+    # На Linux/macOS no-op, на Windows вызывает WinAPI без исключений
+    nezuko.set_keep_awake(True)
+    nezuko.set_keep_awake(False)
+
+
+def test_recover_after_reload_two_stage_scroll_and_resume():
+    """Проверяет двухэтапный поиск плеера после F5: сначала вниз, затем вверх,
+    и приоритетный клик по кнопке 'Продолжить с ...'."""
+
+    scrolls = []
+    clicks = []
+    f5_pressed = []
+
+    frame_static = Image.new("RGB", (320, 180), color=(15, 15, 25))
+    frame_after_down = Image.new("RGB", (320, 180), color=(35, 35, 50))
+    frame_player_up = Image.new("RGB", (320, 180), color=(60, 40, 90))
+    frame_moving = Image.new("RGB", (320, 180), color=(120, 180, 140))
+
+    # Последовательность возвращаемых кадров при grab_screen:
+    # 1-2: initial _check_video_moving (не движется)
+    # 3-4: scroll down step 1 (before/after -> сдвинулся)
+    # 5-6: scroll down step 2 (before/after -> упёрлись в низ, кадр не изменился!)
+    # 7-8: scroll up step 1 (before/after -> сдвинулся, появился плеер!)
+    # 9-10: _check_video_moving после клика по "Продолжить с 44:31" (движется!)
+    # 11: скриншот панели управления для enter_fullscreen
+    frames = iter([
+        frame_static, frame_static,
+        frame_static, frame_after_down,
+        frame_after_down, frame_after_down,
+        frame_after_down, frame_player_up,
+        frame_player_up, frame_moving,
+        frame_moving,
+    ])
+
+    ai_responses = iter([
+        {"action": "not_found"},  # шаг 0 (текущий экран)
+        {"action": "not_found"},  # этап 1: вниз 1/2 (шаг 2/2 пропустится, т.к. упёрлись в низ)
+        {
+            "action": "click_resume",
+            "answer": "Продолжить с 44:31 · 1 эп.",
+            "bbox_2d": [410, 580, 610, 630],
+        },  # этап 2: вверх 1/4 -> найден плеер с кнопкой "Продолжить с..."
+    ])
+
+    monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+    with (
+        mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
+        mock.patch.object(nezuko, "grab_screen", lambda sct, mon: next(frames)),
+        mock.patch.object(nezuko, "ask_ai_post_reload", lambda *a, **kw: next(ai_responses)),
+        mock.patch.object(
+            nezuko,
+            "ask_ai_fullscreen",
+            lambda *a, **kw: {"action": "click_fullscreen", "bbox_2d": [920, 880, 960, 930]},
+        ),
+        mock.patch.object(nezuko.pyautogui, "position", lambda: (10, 10), create=True),
+        mock.patch.object(nezuko.pyautogui, "moveTo", lambda x, y: None, create=True),
+        mock.patch.object(nezuko.pyautogui, "click", lambda x, y: clicks.append((x, y)), create=True),
+        mock.patch.object(nezuko.pyautogui, "press", lambda k: f5_pressed.append(k), create=True),
+        mock.patch.object(nezuko.pyautogui, "scroll", lambda n: scrolls.append(n), create=True),
+    ):
+        ok = nezuko.recover_after_reload(
+            sct=object(),
+            monitor=monitor,
+            idx=1,
+            client=object(),
+            model_id="qwen3-vl-4b-instruct",
+            auto_unload=True,
+            save_debug=False,
+            max_debug_files=0,
+        )
+
+    assert ok is True
+    assert f5_pressed == ["f5"]
+    # Были попытки скролла вниз (-600, -600 -> низ), затем наверх (+700)
+    assert scrolls == [-600, -600, 700]
+    # 1-й клик — фокус перед F5, 2-й — "Продолжить с 44:31", 3-й — кнопка полного экрана ⛶
+    assert len(clicks) == 3
+    assert clicks[1] == (int(0.51 * 1920), int(0.605 * 1080))
+    assert clicks[2] == (int(0.94 * 1920), int(0.905 * 1080))
+
+
+def test_enter_fullscreen_hotkey_fallback_and_already_fullscreen():
+    """Проверяет фолбэк клавишей F при ненайденной кнопке ⛶ и пропуск, если уже в полном экране."""
+    frame = Image.new("RGB", (320, 180), color=(30, 30, 40))
+    monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+    pressed = []
+    clicks = []
+    with (
+        mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
+        mock.patch.object(nezuko, "grab_screen", lambda sct, mon: frame),
+        mock.patch.object(nezuko, "ask_ai_fullscreen", lambda *a, **kw: {"action": "not_found"}),
+        mock.patch.object(nezuko.pyautogui, "position", lambda: (50, 50), create=True),
+        mock.patch.object(nezuko.pyautogui, "moveTo", lambda x, y: None, create=True),
+        mock.patch.object(nezuko.pyautogui, "click", lambda x, y: clicks.append((x, y)), create=True),
+        mock.patch.object(nezuko.pyautogui, "press", lambda k: pressed.append(k), create=True),
+    ):
+        ok = nezuko.enter_fullscreen(
+            sct=object(),
+            monitor=monitor,
+            idx=1,
+            client=object(),
+            model_id="qwen3-vl-4b-instruct",
+            auto_unload=True,
+            save_debug=False,
+            max_debug_files=0,
+            player_point=(960, 540),
+            allow_hotkey_fallback=True,
+        )
+    assert ok is True
+    assert clicks == []
+    assert pressed == ["f"]
+
+    # Уже в полном экране — не кликает и не жмёт F (чтобы не выйти из полного экрана!)
+    pressed.clear()
+    with (
+        mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
+        mock.patch.object(nezuko, "grab_screen", lambda sct, mon: frame),
+        mock.patch.object(nezuko, "ask_ai_fullscreen", lambda *a, **kw: {"action": "already_fullscreen"}),
+        mock.patch.object(nezuko.pyautogui, "position", lambda: (50, 50), create=True),
+        mock.patch.object(nezuko.pyautogui, "moveTo", lambda x, y: None, create=True),
+        mock.patch.object(nezuko.pyautogui, "click", lambda x, y: clicks.append((x, y)), create=True),
+        mock.patch.object(nezuko.pyautogui, "press", lambda k: pressed.append(k), create=True),
+    ):
+        ok_fs = nezuko.enter_fullscreen(
+            sct=object(),
+            monitor=monitor,
+            idx=1,
+            client=object(),
+            model_id="qwen3-vl-4b-instruct",
+            auto_unload=True,
+            save_debug=False,
+            max_debug_files=0,
+            player_point=(960, 540),
+            allow_hotkey_fallback=True,
+        )
+    assert ok_fs is True
+    assert clicks == []
+    assert pressed == []
