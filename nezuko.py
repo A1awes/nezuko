@@ -44,7 +44,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -250,8 +250,10 @@ PROMPT_FULLSCREEN = """Видеоплеер только что запустил
 1) Если плеер УЖЕ развёрнут на весь экран (не видно вкладок, адресной строки браузера и элементов сайта вокруг видео):
    {"action": "already_fullscreen"}
 
-2) Если плеер находится внутри страницы И на нижней панели управления плеера видна кнопка полноэкранного режима (иконка из 4 уголков ⛶ / квадрата со стрелками в правом нижнем углу плеера):
-   Выбери ТОЛЬКО кнопку полного экрана (НЕ нажимай «Картинка в картинке», настройки ⚙, звук или паузу):
+2) Если плеер находится внутри страницы И на нижней панели управления плеера видна кнопка полноэкранного режима:
+   - Это САМАЯ ПРАВАЯ иконка на нижней панели плеера — 4 открытых уголка ⛶ с пустым центром (правее шестерёнки ⚙ и правее иконки «Картинка в картинке»).
+   - НИКОГДА не нажимай на «Картинка в картинке» (прямоугольник с маленьким прямоугольником в углу — ни на панели плеера слева от ⛶, ни на плавающей кнопке Firefox на правом краю видео).
+   - Верни bbox_2d ТОЛЬКО самой правой иконки из 4 уголков ⛶:
    {"action": "click_fullscreen", "bbox_2d": [x1, y1, x2, y2]}
 
 3) Если кнопка полноэкранного режима скрыта или не видна:
@@ -1029,6 +1031,11 @@ def screens_similar(
     return True
 
 
+def spinner_frame_rgb(img: Image.Image) -> np.ndarray:
+    """Уменьшает кадр до 480×270 в полном цвете RGB для точной детекции тонкого спиннера."""
+    return np.asarray(img.resize((480, 270)), dtype=np.int16)
+
+
 def detect_spinner_motion(
     sig_before: np.ndarray,
     sig_after: np.ndarray,
@@ -1037,27 +1044,76 @@ def detect_spinner_motion(
     max_pixels: int = 350,
     max_box_size: int = 28,
 ) -> bool:
-    """Локальный детектор крутящегося спиннера загрузки на замершем кадре (160×90).
-    Ищет компактное пятно анимации внутри области плеера (x: 15%..75%, y: 15%..80%),
-    игнорируя угловые часы, панель задач и общий шум. Помогает, если 4B-модель
-    не разглядела тонкое фиолетовое кольцо на ярком кадре видео."""
+    """Базовый детектор спиннера по двум кадрам (160×90 ч/б или 480×270 RGB)."""
     diff = np.abs(sig_after - sig_before)
-    if float(np.mean(diff)) >= 1.0:
+    if diff.ndim == 3:
+        # Для RGB берём максимум разницы по каналам (фиолетовое кольцо сразу даёт контраст)
+        diff_2d = np.max(diff, axis=2)
+    else:
+        diff_2d = diff
+
+    if float(np.mean(diff_2d)) >= 1.5:
         return False
 
-    h, w = diff.shape
-    y1, y2 = int(h * 0.15), int(h * 0.80)
-    x1, x2 = int(w * 0.15), int(w * 0.75)
-    roi = diff[y1:y2, x1:x2]
+    h, w = diff_2d.shape
+    scale = w / 160.0
+    y1, y2 = int(h * 0.15), int(h * 0.82)
+    x1, x2 = int(w * 0.10), int(w * 0.78)
+    roi = diff_2d[y1:y2, x1:x2]
 
     ys, xs = np.where(roi >= pixel_thresh)
     count = int(len(ys))
-    if count < min_pixels or count > max_pixels:
+    scaled_min = max(min_pixels, int(min_pixels * scale))
+    scaled_max = int(max_pixels * (scale ** 2))
+    scaled_box = int(max_box_size * scale)
+    if count < scaled_min or count > scaled_max:
         return False
 
     bw = int(xs.max() - xs.min()) + 1
     bh = int(ys.max() - ys.min()) + 1
-    return bw <= max_box_size and bh <= max_box_size
+    return bw <= scaled_box and bh <= scaled_box
+
+
+def detect_spinner_in_frames(
+    f1: np.ndarray,
+    f2: np.ndarray,
+    f3: np.ndarray,
+    pixel_thresh: int = 14,
+) -> bool:
+    """Точный RGB-детектор спиннера по 3 быстрым кадрам (шаг 0.35 сек):
+    1) На обоих интервалах (1→2 и 2→3) есть компактное пятно анимации в зоне плеера.
+    2) Центры этих пятен совпадают (спиннер крутится на одном месте, а не случайное мигание)."""
+    if not (detect_spinner_motion(f1, f2, pixel_thresh=pixel_thresh) and detect_spinner_motion(f2, f3, pixel_thresh=pixel_thresh)):
+        return False
+
+    def center_of_motion(a: np.ndarray, b: np.ndarray) -> tuple[float, float] | None:
+        d = np.abs(b - a)
+        d2 = np.max(d, axis=2) if d.ndim == 3 else d
+        h, w = d2.shape
+        roi = d2[int(h * 0.15):int(h * 0.82), int(w * 0.10):int(w * 0.78)]
+        ys, xs = np.where(roi >= pixel_thresh)
+        if len(ys) == 0:
+            return None
+        return float(np.mean(xs)), float(np.mean(ys))
+
+    c1 = center_of_motion(f1, f2)
+    c2 = center_of_motion(f2, f3)
+    if c1 is None or c2 is None:
+        return False
+
+    dist = ((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2) ** 0.5
+    max_shift = 12.0 * (f1.shape[1] / 160.0)
+    return dist <= max_shift
+
+
+def probe_spinner_rgb(sct, monitor: dict, first_img: Image.Image) -> bool:
+    """Снимает ещё 2 быстрых кадра с шагом 0.35 сек (в 480×270 RGB) для надёжной детекции спиннера."""
+    f1 = spinner_frame_rgb(first_img)
+    _sleep_interruptible(0.35)
+    f2 = spinner_frame_rgb(grab_screen(sct, monitor))
+    _sleep_interruptible(0.35)
+    f3 = spinner_frame_rgb(grab_screen(sct, monitor))
+    return detect_spinner_in_frames(f1, f2, f3)
 
 
 def encode_image(img: Image.Image) -> str:
@@ -1452,7 +1508,8 @@ def enter_fullscreen(
             if coords is not None:
                 rx1, rx2 = sorted([coords[0], coords[2]])
                 ry1, ry2 = sorted([coords[1], coords[3]])
-                if (rx2 - rx1) <= 150.0 and (ry2 - ry1) <= 150.0:
+                cy = (ry1 + ry2) / 2.0
+                if (rx2 - rx1) <= 120.0 and (ry2 - ry1) <= 120.0 and cy >= 550.0:
                     if save_debug:
                         saved = save_debug_screenshot(
                             fs_img, coords, "fullscreen", max_files=max_debug_files
@@ -1836,7 +1893,10 @@ def run_session() -> None:
                             current_sig = sig_after
                             cycle_stuck = False
 
-                            spinner_detected = detect_spinner_motion(sigs_before[idx], sig_after)
+                            spinner_detected = (
+                                detect_spinner_motion(sigs_before[idx], sig_after)
+                                or (recover_player_errors and probe_spinner_rgb(sct, monitor, img_after))
+                            )
 
                             for attempt in range(1, max_click_attempts + 1):
                                 temp = 0.3 if attempt > 1 else 0.0
