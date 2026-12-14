@@ -606,3 +606,63 @@ def test_foreground_window_helpers_safe():
     hwnd = nezuko.get_foreground_window()
     nezuko.restore_foreground_window(hwnd)
     nezuko.restore_foreground_window(None)
+
+
+def test_detect_spinner_in_frames_rgb_three_phases():
+    # Имитируем яркий кадр 480×270 RGB с тонким фиолетовым кольцом спиннера,
+    # которое крутится в одной точке (x=180..198, y=120..138) на 3 кадрах
+    base = np.full((270, 480, 3), 180, dtype=np.int16)
+    f1 = base.copy()
+    f2 = base.copy()
+    f3 = base.copy()
+
+    # Разные фазы вращения тонкого фиолетового кольца (R=130, G=100, B=240)
+    f1[122:130, 182:186] = [130, 100, 240]
+    f2[122:126, 186:194] = [130, 100, 240]
+    f3[126:134, 190:194] = [130, 100, 240]
+
+    assert nezuko.detect_spinner_in_frames(f1, f2, f3) is True
+    # Обычная пауза -> False
+    assert nezuko.detect_spinner_in_frames(base, base.copy(), base.copy()) is False
+    # Одиночное мигание только на 1-м интервале -> False
+    assert nezuko.detect_spinner_in_frames(f1, f2, f2.copy()) is False
+
+
+def test_enter_fullscreen_rejects_center_screen_and_checks_prompt():
+    assert "САМАЯ ПРАВАЯ" in nezuko.PROMPT_FULLSCREEN
+    assert "Картинка в картинке" in nezuko.PROMPT_FULLSCREEN
+
+    frame = Image.new("RGB", (320, 180), color=(30, 30, 40))
+    monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    clicks = []
+    pressed = []
+
+    # Модель вернула центр экрана (cy=450 < 550) -> клик отклонён, сработал фолбэк F
+    with (
+        mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
+        mock.patch.object(nezuko, "grab_screen", lambda sct, mon: frame),
+        mock.patch.object(
+            nezuko,
+            "ask_ai_fullscreen",
+            lambda *a, **kw: {"action": "click_fullscreen", "bbox_2d": [460, 420, 520, 480]},
+        ),
+        mock.patch.object(nezuko.pyautogui, "position", lambda: (50, 50), create=True),
+        mock.patch.object(nezuko.pyautogui, "moveTo", lambda x, y: None, create=True),
+        mock.patch.object(nezuko.pyautogui, "click", lambda x, y: clicks.append((x, y)), create=True),
+        mock.patch.object(nezuko.pyautogui, "press", lambda k: pressed.append(k), create=True),
+    ):
+        ok = nezuko.enter_fullscreen(
+            sct=object(),
+            monitor=monitor,
+            idx=1,
+            client=object(),
+            model_id="qwen3-vl-4b-instruct",
+            auto_unload=True,
+            save_debug=False,
+            max_debug_files=0,
+            player_point=(960, 540),
+            allow_hotkey_fallback=True,
+        )
+    assert ok is True
+    assert clicks == []
+    assert pressed == ["f"]
