@@ -44,7 +44,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -66,8 +66,9 @@ CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 DEBUG_DIR = os.path.join(APP_DIR, "debug_clicks")
 LOG_PATH = os.path.join(APP_DIR, "nezuko.log")
 
-# Жёсткий предел F5 на одно непрерывное зависание, чтобы не спамить при пропавшем интернете
+# Жёсткий предел F5 подряд, затем пауза (5 мин) перед новым циклом попыток на случай обрыва интернета
 MAX_RELOADS_PER_STUCK = 2
+RELOAD_COOLDOWN_SECONDS = 300
 FAST_RECHECK_CYCLES = 3
 
 DEFAULT_CONFIG: dict = {
@@ -148,6 +149,8 @@ PROMPT_CHECK = """Посмотри на скриншот экрана.
 Есть ли на экране всплывающее окно проверки вроде "Вы ещё смотрите?" (с выбором числа ИЛИ просто с кнопкой продолжения)?
 
 1) Окно "Вы ещё смотрите?" С ВЫБОРОМ ЧИСЛА (type: "check"):
+   Всплывающее модальное окно ПОВЕРХ видео с явным текстом задания ("Вы ещё смотрите?" / "Нажмите на число ...").
+   ВАЖНО: ряд номеров серий под плеером (187, 188, 189...) — это НЕ проверка, его НИКОГДА не считай окном "check".
    На цифрах могут быть мелкие визуальные помехи и штрихи — игнорируй их.
    - Прочитай целевое число из задания ("Нажмите на число ...") — запиши в "answer".
    - Прочитай слева направо ВСЕ кнопки с вариантами ответа в ряду (НЕ верхнее число-подсказку и НЕ "Хватит на сегодня") — запиши в "options".
@@ -167,7 +170,9 @@ PROMPT_CHECK = """Посмотри на скриншот экрана.
 PROMPT_FULL = """Посмотри на скриншот экрана. Определи состояние видеоплеера:
 
 1) Проверка "Вы ещё смотрите?" С ВЫБОРОМ ЧИСЛА (type: "check"):
-   Всплывающее окно с заданием нажать на конкретное число из ряда кнопок. На цифрах могут быть мелкие визуальные помехи — игнорируй их.
+   Всплывающее модальное окно ПОВЕРХ видео с явным текстом задания ("Вы ещё смотрите?" / "Нажмите на число ...") и рядом кнопок.
+   ВАЖНО: ряд номеров серий под плеером (187, 188, 189...) — это НЕ проверка, его НИКОГДА не считай окном "check".
+   На цифрах могут быть мелкие визуальные помехи — игнорируй их.
    - Прочитай целевое число из задания ("Нажмите на число ...") в "answer".
    - Перечисли слева направо все кнопки с вариантами ответа в "options" (НЕ верхнее число-подсказку и НЕ "Хватит на сегодня").
    - Верни bbox_2d ТОЛЬКО ОДНОЙ совпавшей кнопки (НЕ обводи весь ряд из 4 кнопок целиком):
@@ -193,7 +198,12 @@ PROMPT_FULL = """Посмотри на скриншот экрана. Опред
    Плеер сам пытается запустить серию — вмешиваться НЕ нужно. Верни строго:
    {"found": false, "loading": true}
 
-5) Во всех остальных случаях (просто тёмный кадр, титры, обычный сайт, рабочий стол или обычная пауза без всплывающего окна, ошибки и загрузки) верни строго:
+5) Ошибка сети / страница браузера без интернета (offline: true):
+   Системная заглушка браузера вроде "Нет подключения к интернету", "Не удаётся получить доступ к сайту", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "502 Bad Gateway", "504 Gateway Timeout".
+   Верни строго:
+   {"found": false, "offline": true}
+
+6) Во всех остальных случаях (просто тёмный кадр, титры, обычный сайт, рабочий стол или обычная пауза без всплывающего окна, ошибки и загрузки) верни строго:
 {"found": false}
 
 Координаты bbox_2d строго в шкале от 0 до 1000. Не пиши ничего, кроме валидного JSON."""
@@ -993,6 +1003,37 @@ def screens_similar(
     return True
 
 
+def detect_spinner_motion(
+    sig_before: np.ndarray,
+    sig_after: np.ndarray,
+    pixel_thresh: int = 12,
+    min_pixels: int = 6,
+    max_pixels: int = 350,
+    max_box_size: int = 28,
+) -> bool:
+    """Локальный детектор крутящегося спиннера загрузки на замершем кадре (160×90).
+    Ищет компактное пятно анимации внутри области плеера (x: 15%..75%, y: 15%..80%),
+    игнорируя угловые часы, панель задач и общий шум. Помогает, если 4B-модель
+    не разглядела тонкое фиолетовое кольцо на ярком кадре видео."""
+    diff = np.abs(sig_after - sig_before)
+    if float(np.mean(diff)) >= 1.0:
+        return False
+
+    h, w = diff.shape
+    y1, y2 = int(h * 0.15), int(h * 0.80)
+    x1, x2 = int(w * 0.15), int(w * 0.75)
+    roi = diff[y1:y2, x1:x2]
+
+    ys, xs = np.where(roi >= pixel_thresh)
+    count = int(len(ys))
+    if count < min_pixels or count > max_pixels:
+        return False
+
+    bw = int(xs.max() - xs.min()) + 1
+    bh = int(ys.max() - ys.min()) + 1
+    return bw <= max_box_size and bh <= max_box_size
+
+
 def encode_image(img: Image.Image) -> str:
     resized = img.copy()
     resized.thumbnail((1280, 720))
@@ -1678,6 +1719,7 @@ def run_session() -> None:
             stuck_cycles = {idx: 0 for idx in target_monitors}
             failed_error_btns: dict[int, list[str]] = {idx: [] for idx in target_monitors}
             reload_attempts = {idx: 0 for idx in target_monitors}
+            last_reload_limit_time = {idx: 0.0 for idx in target_monitors}
             fast_recheck_left = {idx: 0 for idx in target_monitors}
 
             while True:
@@ -1708,8 +1750,10 @@ def run_session() -> None:
                             current_sig = sig_after
                             cycle_stuck = False
 
+                            spinner_detected = detect_spinner_motion(sigs_before[idx], sig_after)
+
                             for attempt in range(1, max_click_attempts + 1):
-                                temp = 0.3 if (is_recheck or attempt > 1) else 0.0
+                                temp = 0.3 if attempt > 1 else 0.0
                                 tag = f" (попытка {attempt}/{max_click_attempts})" if attempt > 1 else ""
                                 recheck_tag = " [перепроверка]" if is_recheck and attempt == 1 else ""
                                 log(f"Экран замер — проверяю через ИИ{recheck_tag}{tag}...", kind="ai", monitor=idx)
@@ -1824,6 +1868,24 @@ def run_session() -> None:
                                     last_false_sig[idx] = None
                                     cycle_stuck = True
                                     break
+                                elif result.get("offline"):
+                                    log(
+                                        "Обнаружена ошибка сети / заглушка браузера — жду восстановления и перезагружу страницу.",
+                                        kind="warn",
+                                        monitor=idx,
+                                    )
+                                    last_false_sig[idx] = None
+                                    cycle_stuck = True
+                                    break
+                                elif spinner_detected and recover_player_errors:
+                                    log(
+                                        "Замечен крутящийся спиннер в плеере — считаю буферизацией, проверю в следующем цикле.",
+                                        kind="sleep",
+                                        monitor=idx,
+                                    )
+                                    last_false_sig[idx] = None
+                                    cycle_stuck = True
+                                    break
                                 else:
                                     last_false_sig[idx] = current_sig
                                     stuck_cycles[idx] = 0
@@ -1836,6 +1898,24 @@ def run_session() -> None:
                                     and stuck_reload_cycles > 0
                                     and stuck_cycles[idx] >= stuck_reload_cycles
                                 ):
+                                    if reload_attempts[idx] >= MAX_RELOADS_PER_STUCK:
+                                        now_ts = time.time()
+                                        if last_reload_limit_time[idx] == 0.0:
+                                            last_reload_limit_time[idx] = now_ts
+                                            log(
+                                                f"Лимит перезагрузок F5 ({MAX_RELOADS_PER_STUCK}) исчерпан — подожду {RELOAD_COOLDOWN_SECONDS // 60} мин и попробую снова.",
+                                                kind="warn",
+                                                monitor=idx,
+                                            )
+                                        elif (now_ts - last_reload_limit_time[idx]) >= RELOAD_COOLDOWN_SECONDS:
+                                            log(
+                                                "Пауза после лимита F5 завершена — пробую восстановить просмотр снова.",
+                                                kind="info",
+                                                monitor=idx,
+                                            )
+                                            reload_attempts[idx] = 0
+                                            last_reload_limit_time[idx] = 0.0
+
                                     if reload_attempts[idx] < MAX_RELOADS_PER_STUCK:
                                         reload_attempts[idx] += 1
                                         log(
@@ -1860,18 +1940,15 @@ def run_session() -> None:
                                         fast_recheck_left[idx] = FAST_RECHECK_CYCLES
                                         if recovered:
                                             last_false_sig[idx] = None
-                                    else:
-                                        log(
-                                            f"Лимит перезагрузок F5 ({MAX_RELOADS_PER_STUCK}) исчерпан — жду восстановления сети/плеера.",
-                                            kind="warn",
-                                            monitor=idx,
-                                        )
+                                            reload_attempts[idx] = 0
+                                            last_reload_limit_time[idx] = 0.0
                         else:
                             # Экран нормально движется — сбрасываем все счётчики зависаний
                             last_false_sig[idx] = None
                             stuck_cycles[idx] = 0
                             failed_error_btns[idx].clear()
                             reload_attempts[idx] = 0
+                            last_reload_limit_time[idx] = 0.0
 
                 except KeyboardInterrupt:
                     raise
