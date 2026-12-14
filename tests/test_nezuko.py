@@ -349,27 +349,29 @@ def test_set_keep_awake_safe():
 
 
 def test_recover_after_reload_two_stage_scroll_and_resume():
-    """Проверяет двухэтапный поиск плеера после F5: сначала вниз, затем вверх,
-    и приоритетный клик по кнопке 'Продолжить с ...'."""
+    """Проверяет двухэтапный поиск плеера после F5:
+    даже если страница менялась при отрисовке после F5, бот НЕ считает это
+    автозапуском видео, а вызывает ИИ, скроллит вниз -> вверх и кликает 'Продолжить с ...'."""
 
     scrolls = []
     clicks = []
     f5_pressed = []
 
+    frame_rendering = Image.new("RGB", (320, 180), color=(5, 5, 10))
     frame_static = Image.new("RGB", (320, 180), color=(15, 15, 25))
     frame_after_down = Image.new("RGB", (320, 180), color=(35, 35, 50))
     frame_player_up = Image.new("RGB", (320, 180), color=(60, 40, 90))
     frame_moving = Image.new("RGB", (320, 180), color=(120, 180, 140))
 
     # Последовательность возвращаемых кадров при grab_screen:
-    # 1-2: initial _check_video_moving (не движется)
-    # 3-4: scroll down step 1 (before/after -> сдвинулся)
-    # 5-6: scroll down step 2 (before/after -> упёрлись в низ, кадр не изменился!)
-    # 7-8: scroll up step 1 (before/after -> сдвинулся, появился плеер!)
-    # 9-10: _check_video_moving после клика по "Продолжить с 44:31" (движется!)
-    # 11: скриншот панели управления для enter_fullscreen
+    # 1-3: _wait_page_settled (сначала отрисовка изменила кадр, потом стабилизировался!)
+    # 4-5: scroll down step 1 (before/after -> сдвинулся)
+    # 6-7: scroll down step 2 (before/after -> упёрлись в низ, кадр не изменился!)
+    # 8-9: scroll up step 1 (before/after -> сдвинулся, появился плеер!)
+    # 10-11: _check_video_moving после клика по "Продолжить с 44:31" (движется!)
+    # 12: скриншот панели управления для enter_fullscreen
     frames = iter([
-        frame_static, frame_static,
+        frame_rendering, frame_static, frame_static,
         frame_static, frame_after_down,
         frame_after_down, frame_after_down,
         frame_after_down, frame_player_up,
@@ -483,3 +485,60 @@ def test_enter_fullscreen_hotkey_fallback_and_already_fullscreen():
     assert ok_fs is True
     assert clicks == []
     assert pressed == []
+
+
+def test_recover_after_reload_waits_when_player_loading():
+    """Если после F5 плеер уже в кадре, но ещё прогружается (action='loading'),
+    бот ждёт на месте без скролла и кликает Play, когда кнопка появляется."""
+    scrolls = []
+    clicks = []
+
+    frame_loading = Image.new("RGB", (320, 180), color=(20, 20, 30))
+    frame_ready = Image.new("RGB", (320, 180), color=(50, 40, 80))
+    frame_moving = Image.new("RGB", (320, 180), color=(140, 180, 120))
+
+    # 1-2: _wait_page_settled (стабильный кадр загрузки)
+    # 3: кадр после 4 сек ожидания (появилась кнопка Play)
+    # 4-5: _check_video_moving после клика Play (видео пошло!)
+    # 6: кадр для enter_fullscreen
+    frames = iter([
+        frame_loading, frame_loading,
+        frame_ready,
+        frame_ready, frame_moving,
+        frame_moving,
+    ])
+    ai_responses = iter([
+        {"action": "loading"},
+        {"action": "click_play", "answer": "Play", "bbox_2d": [460, 300, 540, 420]},
+    ])
+    monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+    with (
+        mock.patch.object(nezuko, "_sleep_interruptible", lambda _: None),
+        mock.patch.object(nezuko, "grab_screen", lambda sct, mon: next(frames)),
+        mock.patch.object(nezuko, "ask_ai_post_reload", lambda *a, **kw: next(ai_responses)),
+        mock.patch.object(
+            nezuko,
+            "ask_ai_fullscreen",
+            lambda *a, **kw: {"action": "already_fullscreen"},
+        ),
+        mock.patch.object(nezuko.pyautogui, "position", lambda: (10, 10), create=True),
+        mock.patch.object(nezuko.pyautogui, "moveTo", lambda x, y: None, create=True),
+        mock.patch.object(nezuko.pyautogui, "click", lambda x, y: clicks.append((x, y)), create=True),
+        mock.patch.object(nezuko.pyautogui, "press", lambda k: None, create=True),
+        mock.patch.object(nezuko.pyautogui, "scroll", lambda n: scrolls.append(n), create=True),
+    ):
+        ok = nezuko.recover_after_reload(
+            sct=object(),
+            monitor=monitor,
+            idx=1,
+            client=object(),
+            model_id="qwen3-vl-4b-instruct",
+            auto_unload=True,
+            save_debug=False,
+            max_debug_files=0,
+        )
+
+    assert ok is True
+    assert scrolls == []
+    assert len(clicks) == 2
