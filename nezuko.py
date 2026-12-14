@@ -44,7 +44,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -84,6 +84,7 @@ DEFAULT_CONFIG: dict = {
     "auto_fullscreen_after_reload": True, # True = возвращать плеер в полноэкранный режим после F5 и клика по Play
     "fast_recheck_seconds": 15,           # пауза быстрой перепроверки после клика/перезагрузки, сек
     "keep_screen_awake": True,            # True = не давать Windows гасить экран во время наблюдения
+    "restore_window_focus": True,         # True = возвращать фокус в прежнее окно после клика (для 2+ мониторов)
     "save_log_file": True,                # True = писать чистый лог в nezuko.log (ротация 1 МБ × 3)
     "save_debug_screenshots": True,       # True = сохранять скриншоты с точкой клика в debug_clicks/
     "max_debug_files": 30,                # сколько последних скриншотов хранить
@@ -102,6 +103,7 @@ SETTINGS_SPEC: list[tuple[str, str, str, str]] = [
     ("auto_fullscreen_after_reload", "Полный экран после F5", "", "возвращать плеер в полноэкранный режим после автозапуска"),
     ("fast_recheck_seconds", "Быстрая перепроверка", "сек", "пауза после клика для отлова двойной капчи или спиннера"),
     ("keep_screen_awake", "Не гасить экран Windows", "", "запрещать отключение дисплея на время наблюдения"),
+    ("restore_window_focus", "Возвращать фокус окна", "", "возвращать фокус в прежнее окно после клика (удобно с 2+ мониторами)"),
     ("save_log_file", "Запись лога в nezuko.log", "", "сохранять журнал событий в файл рядом с программой"),
     ("save_debug_screenshots", "Debug-скриншоты кликов", "", "сохранять скриншоты с рамкой и точкой клика в debug_clicks/"),
     ("max_debug_files", "Лимит debug-файлов", "шт.", "сколько последних скриншотов хранить (0 = без автоочистки)"),
@@ -471,6 +473,30 @@ def set_keep_awake(enabled: bool) -> None:
     try:
         flags = _ES_CONTINUOUS | (_ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED if enabled else 0)
         ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def get_foreground_window() -> int | None:
+    """Возвращает дескриптор активного окна Windows (безопасный no-op вне Windows)."""
+    if os.name != "nt":
+        return None
+    try:
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+        return hwnd if hwnd else None
+    except Exception:
+        return None
+
+
+def restore_foreground_window(hwnd: int | None) -> None:
+    """Возвращает фокус в ранее активное окно Windows после фонового клика на другом мониторе."""
+    if os.name != "nt" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        current = int(user32.GetForegroundWindow())
+        if current != hwnd and user32.IsWindow(hwnd):
+            user32.SetForegroundWindow(hwnd)
     except Exception:
         pass
 
@@ -1084,12 +1110,37 @@ def is_forbidden_answer(answer: object) -> bool:
     return any(bad in low for bad in ("хватит на сегодня", "не смотрю", "выйти из видео"))
 
 
+def is_sequential_options(options: object) -> bool:
+    """Распознаёт ряд последовательных номеров серий под плеером (187, 188, 189, 190...),
+    чтобы модель в оконном режиме никогда не кликнула по панели эпизодов вместо капчи."""
+    if not isinstance(options, list) or len(options) < 3:
+        return False
+    digits = [_digits_only(o) for o in options]
+    if not all(digits):
+        return False
+    try:
+        nums = [int(d) for d in digits]
+    except ValueError:
+        return False
+    return all(nums[i + 1] - nums[i] == 1 for i in range(len(nums) - 1))
+
+
+def should_keep_model_warm(
+    stuck_cycles: dict[int, int],
+    fast_recheck_left: dict[int, int],
+) -> bool:
+    """Возвращает True, пока идёт серия сбоев/буферизации или быстрая перепроверка,
+    чтобы не выгружать модель в 0 МБ и не грузить её заново каждые 15 секунд."""
+    return any(v > 0 for v in stuck_cycles.values()) or any(v > 0 for v in fast_recheck_left.values())
+
+
 def resolve_button_bbox(result: dict, coords: list[float]) -> tuple[list[float] | None, bool]:
     """Страховка для числовой проверки (type='check'):
-    1) Проверяет, что целевое число answer есть среди options (даже при нормальной узкой рамке).
-    2) Если модель обвела весь ряд кнопок вместо одной (ширина >= 2.8 * высоты),
+    1) Отбраковывает ряд последовательных номеров серий (187, 188, 189...).
+    2) Проверяет, что целевое число answer есть среди options (даже при нормальной узкой рамке).
+    3) Если модель обвела весь ряд кнопок вместо одной (ширина >= 2.8 * высоты),
        делит ряд по options (сравнивая по цифрам) и вырезает нужную кнопку.
-    3) Если число не найдено в options или широкий ряд не удалось разделить — возвращает (None, False),
+    4) Если число не найдено в options или широкий ряд не удалось разделить — возвращает (None, False),
        чтобы не кликать наугад. Кнопки 'continue' и 'player_error' не трогает."""
     if result.get("type", "check") != "check":
         return coords, False
@@ -1100,6 +1151,9 @@ def resolve_button_bbox(result: dict, coords: list[float]) -> tuple[list[float] 
         return coords, False
 
     options = result.get("options")
+    if is_sequential_options(options):
+        return None, False
+
     norm_opts: list[str] = []
     if isinstance(options, list) and options:
         norm_opts = [_digits_only(o) for o in options]
@@ -1224,7 +1278,7 @@ def _ask_vision(
     # Страховочный TTL отправляем только в режиме автовыгрузки;
     # при auto_unload=False модель остаётся в памяти без принудительного сброса.
     if auto_unload:
-        kwargs["extra_body"] = {"ttl": 60}
+        kwargs["extra_body"] = {"ttl": 180}
 
     response = client.chat.completions.create(**kwargs)
     return parse_ai_response(response.choices[0].message.content or "")
@@ -1478,6 +1532,7 @@ def recover_after_reload(
     save_debug: bool,
     max_debug_files: int,
     auto_fullscreen: bool = True,
+    restore_focus: bool = True,
 ) -> bool:
     """Изолированный сценарий после F5:
     1) Ждёт стабилизации отрисовки страницы и всегда проверяет экран через ИИ.
@@ -1485,6 +1540,35 @@ def recover_after_reload(
        если не найден или упёрлись в низ — наверх (до 6 шагов).
     3) Приоритетно нажимает «Продолжить с ...», при её отсутствии — кнопку Play.
     4) При auto_fullscreen=True разворачивает запущенный плеер обратно на весь экран."""
+    prev_hwnd = get_foreground_window() if restore_focus else None
+    try:
+        return _recover_after_reload_impl(
+            sct=sct,
+            monitor=monitor,
+            idx=idx,
+            client=client,
+            model_id=model_id,
+            auto_unload=auto_unload,
+            save_debug=save_debug,
+            max_debug_files=max_debug_files,
+            auto_fullscreen=auto_fullscreen,
+        )
+    finally:
+        if restore_focus:
+            restore_foreground_window(prev_hwnd)
+
+
+def _recover_after_reload_impl(
+    sct,
+    monitor: dict,
+    idx: int,
+    client: OpenAI,
+    model_id: str,
+    auto_unload: bool,
+    save_debug: bool,
+    max_debug_files: int,
+    auto_fullscreen: bool = True,
+) -> bool:
     log("Обновляю страницу (F5) и жду загрузку плеера...", kind="warn", monitor=idx)
     trigger_page_reload(monitor)
 
@@ -1669,6 +1753,7 @@ def run_session() -> None:
     auto_fullscreen_after_reload = cfg["auto_fullscreen_after_reload"]
     fast_recheck_seconds = cfg["fast_recheck_seconds"]
     keep_screen_awake = cfg["keep_screen_awake"]
+    restore_window_focus = cfg["restore_window_focus"]
     save_log_file = cfg["save_log_file"]
     save_debug = cfg["save_debug_screenshots"]
     max_debug_files = cfg["max_debug_files"]
@@ -1721,6 +1806,7 @@ def run_session() -> None:
             reload_attempts = {idx: 0 for idx in target_monitors}
             last_reload_limit_time = {idx: 0.0 for idx in target_monitors}
             fast_recheck_left = {idx: 0 for idx in target_monitors}
+            model_loaded = False
 
             while True:
                 ai_used = False
@@ -1761,6 +1847,7 @@ def run_session() -> None:
                                 t0 = time.time()
                                 last_check_time[idx] = t0
                                 ai_used = True
+                                model_loaded = True
 
                                 result = ask_ai(
                                     client,
@@ -1776,39 +1863,39 @@ def run_session() -> None:
                                 if result.get("found"):
                                     event_type = result.get("type", "check")
                                     coords = parse_bbox(result.get("bbox_2d"))
+                                    reject_reason: str | None = None
+                                    was_split = False
+
                                     if coords is None:
-                                        log(
-                                            f"Некорректные координаты вне 0..1000, не кликаю: {result.get('bbox_2d')}",
-                                            kind="warn",
-                                            monitor=idx,
-                                        )
+                                        reject_reason = f"Некорректные координаты вне 0..1000, не кликаю: {result.get('bbox_2d')}"
+                                    elif is_forbidden_answer(result.get("answer")):
+                                        reject_reason = f"Игнорирую кнопку отказа '{result.get('answer')}', не кликаю."
+                                    elif event_type == "check" and is_sequential_options(result.get("options")):
+                                        reject_reason = f"Ряд {result.get('options')} похож на номера серий под плеером, а не на капчу — не кликаю."
+                                    else:
+                                        coords, was_split = resolve_button_bbox(result, coords)
+                                        if coords is None:
+                                            reject_reason = (
+                                                f"Не удалось безопасно сопоставить кнопку '{result.get('answer')}' "
+                                                f"с options {result.get('options')} — повторяю запрос."
+                                            )
+
+                                    if reject_reason is not None:
+                                        log(reject_reason, kind="warn", monitor=idx)
                                         if attempt < max_click_attempts:
                                             continue
-                                        last_false_sig[idx] = current_sig
+                                        if spinner_detected and recover_player_errors:
+                                            log(
+                                                "Ложный ответ отклонён, но в плеере замечен спиннер — считаю буферизацией.",
+                                                kind="sleep",
+                                                monitor=idx,
+                                            )
+                                            last_false_sig[idx] = None
+                                            cycle_stuck = True
+                                        else:
+                                            last_false_sig[idx] = current_sig
                                         break
 
-                                    if is_forbidden_answer(result.get("answer")):
-                                        log(
-                                            f"Игнорирую кнопку отказа '{result.get('answer')}', не кликаю.",
-                                            kind="warn",
-                                            monitor=idx,
-                                        )
-                                        if attempt < max_click_attempts:
-                                            continue
-                                        last_false_sig[idx] = current_sig
-                                        break
-
-                                    coords, was_split = resolve_button_bbox(result, coords)
-                                    if coords is None:
-                                        log(
-                                            f"Не удалось безопасно сопоставить кнопку '{result.get('answer')}' с options {result.get('options')} — повторяю запрос.",
-                                            kind="warn",
-                                            monitor=idx,
-                                        )
-                                        if attempt < max_click_attempts:
-                                            continue
-                                        last_false_sig[idx] = current_sig
-                                        break
                                     if was_split:
                                         log(
                                             f"Модель обвела весь ряд — вырезал нужную кнопку '{result.get('answer')}': {coords}",
@@ -1826,9 +1913,12 @@ def run_session() -> None:
                                         log(f"Скриншот клика сохранён: {saved}", kind="info", monitor=idx)
 
                                     click_x, click_y = bbox_to_click(coords, monitor)
+                                    prev_hwnd = get_foreground_window() if restore_window_focus else None
                                     old_x, old_y = pyautogui.position()
                                     pyautogui.click(click_x, click_y)
                                     pyautogui.moveTo(old_x, old_y)
+                                    if restore_window_focus:
+                                        restore_foreground_window(prev_hwnd)
                                     action_prefix = "Ошибка плеера — кликнул" if event_type == "player_error" else "Кликнул"
                                     log(f"{action_prefix} по '{result.get('answer')}' в ({click_x}, {click_y})", kind="click", monitor=idx)
                                     last_false_sig[idx] = None
@@ -1926,6 +2016,7 @@ def run_session() -> None:
                                         stuck_cycles[idx] = 0
                                         failed_error_btns[idx].clear()
                                         ai_used = True
+                                        model_loaded = True
                                         recovered = recover_after_reload(
                                             sct=sct,
                                             monitor=monitor,
@@ -1936,6 +2027,7 @@ def run_session() -> None:
                                             save_debug=save_debug,
                                             max_debug_files=max_debug_files,
                                             auto_fullscreen=auto_fullscreen_after_reload,
+                                            restore_focus=restore_window_focus,
                                         )
                                         fast_recheck_left[idx] = FAST_RECHECK_CYCLES
                                         if recovered:
@@ -1955,8 +2047,16 @@ def run_session() -> None:
                 except Exception as e:
                     log(f"Ошибка цикла: {e}. Продолжаю работу через {check_interval} сек...", kind="err")
                 finally:
-                    if auto_unload and ai_used:
-                        unload_model(base_host, model_id)
+                    if auto_unload and model_loaded:
+                        if should_keep_model_warm(stuck_cycles, fast_recheck_left):
+                            if ai_used:
+                                log(
+                                    "Оставляю модель в памяти на время быстрой перепроверки / восстановления.",
+                                    kind="lm",
+                                )
+                        else:
+                            unload_model(base_host, model_id)
+                            model_loaded = False
 
                 if any(fast_recheck_left[idx] > 0 for idx in target_monitors):
                     for idx in target_monitors:
@@ -1968,6 +2068,8 @@ def run_session() -> None:
 
                 _sleep_interruptible(sleep_for)
     finally:
+        if auto_unload and locals().get("model_loaded"):
+            unload_model(base_host, model_id)
         set_keep_awake(False)
         setup_file_logger(False)
 
