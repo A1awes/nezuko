@@ -229,6 +229,7 @@ def test_load_config_merges_and_validates(tmp_path):
                 "auto_fullscreen_after_reload": False,
                 "fast_recheck_seconds": 2,
                 "keep_screen_awake": False,
+                "restore_window_focus": False,
                 "save_log_file": False,
                 "max_debug_files": -5,
                 "model_id": "",
@@ -246,6 +247,7 @@ def test_load_config_merges_and_validates(tmp_path):
     assert cfg["auto_fullscreen_after_reload"] is False
     assert cfg["fast_recheck_seconds"] == 5
     assert cfg["keep_screen_awake"] is False
+    assert cfg["restore_window_focus"] is False
     assert cfg["save_log_file"] is False
     assert cfg["max_debug_files"] == 0
     assert cfg["model_id"] == nezuko.DEFAULT_CONFIG["model_id"]
@@ -301,6 +303,7 @@ def test_parse_setting_input_and_presets(tmp_path):
     assert nezuko.parse_setting_input("auto_unload", "нет") == (True, False)
     assert nezuko.parse_setting_input("recover_player_errors", "выкл") == (True, False)
     assert nezuko.parse_setting_input("keep_screen_awake", "нет") == (True, False)
+    assert nezuko.parse_setting_input("restore_window_focus", "выкл") == (True, False)
     assert nezuko.parse_setting_input("save_log_file", "да") == (True, True)
     assert nezuko.parse_setting_input("base_host", "http://127.0.0.1:1234/") == (
         True,
@@ -573,3 +576,33 @@ def test_prompts_forbid_episode_bar_and_handle_offline():
     p_full = nezuko.build_prompt(recover_player_errors=True)
     assert "номеров серий" in p_full
     assert '"offline": true' in p_full
+
+
+def test_is_sequential_options_blocks_episode_bar():
+    # Панель номеров серий (даже если answer попал в список!) — всегда блокируется
+    assert nezuko.is_sequential_options(["187", "188", "189", "190"]) is True
+    assert nezuko.is_sequential_options(["1", "2", "3"]) is True
+    assert nezuko.is_sequential_options(["19", "14", "41", "34"]) is False
+    assert nezuko.is_sequential_options(["10", "11"]) is False
+
+    res_episode_hit = {
+        "found": True,
+        "type": "check",
+        "answer": "189",
+        "options": ["187", "188", "189", "190"],
+        "bbox_2d": [450, 900, 480, 935],
+    }
+    assert nezuko.resolve_button_bbox(res_episode_hit, [450.0, 900.0, 480.0, 935.0]) == (None, False)
+
+
+def test_should_keep_model_warm():
+    assert nezuko.should_keep_model_warm({1: 0, 2: 0}, {1: 0, 2: 0}) is False
+    assert nezuko.should_keep_model_warm({1: 1, 2: 0}, {1: 0, 2: 0}) is True
+    assert nezuko.should_keep_model_warm({1: 0, 2: 0}, {1: 0, 2: 2}) is True
+
+
+def test_foreground_window_helpers_safe():
+    # На Linux/macOS no-op, на Windows безопасно читает/восстанавливает HWND
+    hwnd = nezuko.get_foreground_window()
+    nezuko.restore_foreground_window(hwnd)
+    nezuko.restore_foreground_window(None)
