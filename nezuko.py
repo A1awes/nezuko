@@ -44,7 +44,7 @@ import pyautogui
 from openai import APIConnectionError, OpenAI
 from PIL import Image, ImageDraw
 
-__version__ = "1.2.6"
+__version__ = "1.2.7"
 
 # Отключаем встроенную проверку угла экрана в pyautogui, чтобы спрятанный в углу
 # курсор не блокировал ночные клики. Выход и меню всегда доступны по Ctrl+C.
@@ -70,6 +70,12 @@ LOG_PATH = os.path.join(APP_DIR, "nezuko.log")
 MAX_RELOADS_PER_STUCK = 2
 RELOAD_COOLDOWN_SECONDS = 300
 FAST_RECHECK_CYCLES = 3
+
+# Допустимое отношение ширины к высоте РЯДА из 4 кнопок капчи в ПИКСЕЛЯХ
+# (на реальных скриншотах ≈ 7.2; три кнопки ≈ 6.3; одна кнопка ≈ 1.2).
+# Если вёрстка капчи на сайте изменится — подправь эти два числа.
+ROW_MIN_ASPECT = 6.6
+ROW_MAX_ASPECT = 8.0
 
 DEFAULT_CONFIG: dict = {
     "model_id": "qwen3-vl-4b-instruct",   # точное имя модели в LM Studio
@@ -155,8 +161,11 @@ PROMPT_CHECK = """Посмотри на скриншот экрана.
    ВАЖНО: ряд номеров серий под плеером (187, 188, 189...) — это НЕ проверка, его НИКОГДА не считай окном "check".
    На цифрах могут быть мелкие визуальные помехи и штрихи — игнорируй их.
    - Прочитай целевое число из задания ("Нажмите на число ...") — запиши в "answer".
-   - Прочитай слева направо ВСЕ кнопки с вариантами ответа в ряду (НЕ верхнее число-подсказку и НЕ "Хватит на сегодня") — запиши в "options".
-   - Верни bbox_2d ТОЛЬКО ОДНОЙ совпавшей кнопки (НЕ обводи весь ряд из 4 кнопок целиком):
+   - Прочитай слева направо ВСЕ 4 кнопки с вариантами ответа в ряду (НЕ верхнее число-подсказку и НЕ "Хватит на сегодня") — запиши в "options".
+   - КООРДИНАТЫ ВЫБИРАЕТ ПРОГРАММА, не ты. Верни bbox_2d ВСЕГО РЯДА ИЗ ЧЕТЫРЁХ КНОПОК:
+     левая граница — внешний левый край 1-й кнопки, правая — внешний правый край 4-й,
+     верх и низ охватывают все 4 кнопки. НЕ возвращай рамку одной кнопки или части ряда.
+     Если не уверен в положении ряда — верни {"found": false}.
    {"found": true, "type": "check", "answer": "<число>", "options": ["<в1>", "<в2>", "<в3>", "<в4>"], "bbox_2d": [x1, y1, x2, y2]}
 
 2) Окно "Вы ещё смотрите?" БЕЗ ЧИСЕЛ — с кнопкой продолжения (type: "continue"):
@@ -176,8 +185,11 @@ PROMPT_FULL = """Посмотри на скриншот экрана. Опред
    ВАЖНО: ряд номеров серий под плеером (187, 188, 189...) — это НЕ проверка, его НИКОГДА не считай окном "check".
    На цифрах могут быть мелкие визуальные помехи — игнорируй их.
    - Прочитай целевое число из задания ("Нажмите на число ...") в "answer".
-   - Перечисли слева направо все кнопки с вариантами ответа в "options" (НЕ верхнее число-подсказку и НЕ "Хватит на сегодня").
-   - Верни bbox_2d ТОЛЬКО ОДНОЙ совпавшей кнопки (НЕ обводи весь ряд из 4 кнопок целиком):
+   - Перечисли слева направо все 4 кнопки с вариантами ответа в "options" (НЕ верхнее число-подсказку и НЕ "Хватит на сегодня").
+   - КООРДИНАТЫ ВЫБИРАЕТ ПРОГРАММА, не ты. Верни bbox_2d ВСЕГО РЯДА ИЗ ЧЕТЫРЁХ КНОПОК:
+     левая граница — внешний левый край 1-й кнопки, правая — внешний правый край 4-й,
+     верх и низ охватывают все 4 кнопки. НЕ возвращай рамку одной кнопки или части ряда.
+     Если не уверен в положении ряда — верни {"found": false}.
    {"found": true, "type": "check", "answer": "<число>", "options": ["<в1>", "<в2>", "<в3>", "<в4>"], "bbox_2d": [x1, y1, x2, y2]}
 
 2) Проверка "Вы ещё смотрите?" БЕЗ ЧИСЕЛ — с кнопкой продолжения (type: "continue"):
@@ -1190,51 +1202,87 @@ def should_keep_model_warm(
     return any(v > 0 for v in stuck_cycles.values()) or any(v > 0 for v in fast_recheck_left.values())
 
 
-def resolve_button_bbox(result: dict, coords: list[float]) -> tuple[list[float] | None, bool]:
-    """Страховка для числовой проверки (type='check'):
-    1) Отбраковывает ряд последовательных номеров серий (187, 188, 189...).
-    2) Проверяет, что целевое число answer есть среди options (даже при нормальной узкой рамке).
-    3) Если модель обвела весь ряд кнопок вместо одной (ширина >= 2.8 * высоты),
-       делит ряд по options (сравнивая по цифрам) и вырезает нужную кнопку.
-    4) Если число не найдено в options или широкий ряд не удалось разделить — возвращает (None, False),
-       чтобы не кликать наугад. Кнопки 'continue' и 'player_error' не трогает."""
+def resolve_button_bbox(
+    result: dict,
+    coords: list[float],
+    screen_aspect: float = 16 / 9,
+) -> tuple[list[float] | None, bool]:
+    """Безопасная обработка числовой проверки (type='check').
+
+    Контракт: модель ОБЯЗАНА вернуть рамку ВСЕГО ряда из 4 кнопок, а нужную кнопку
+    определяет Python по индексу answer в options. Координаты отдельной кнопки
+    от модели больше не принимаются.
+
+    Любая сомнительная геометрия -> (None, False): клика не будет.
+    Проверки:
+      1) options — ровно 4 различные кнопки с числами, не ряд номеров серий;
+      2) answer встречается среди options ровно один раз;
+      3) рамка по форме похожа на ряд из 4 кнопок (отношение сторон считается
+         в ПИКСЕЛЯХ: нормализованные 0..1000 растянуты по осям неодинаково).
+    Кнопки 'continue' и 'player_error' не трогаются."""
     if result.get("type", "check") != "check":
         return coords, False
 
-    ans_digits = _digits_only(result.get("answer"))
-    if not ans_digits:
+    ans = _digits_only(result.get("answer"))
+    if not ans:
         # Текстовая кнопка (напр. модель пометила «Продолжить просмотр» как check) — не режем и не блокируем
         return coords, False
 
     options = result.get("options")
+    if not isinstance(options, list) or len(options) != 4:
+        return None, False
     if is_sequential_options(options):
         return None, False
 
-    norm_opts: list[str] = []
-    if isinstance(options, list) and options:
-        norm_opts = [_digits_only(o) for o in options]
-        if any(norm_opts) and ans_digits not in norm_opts:
-            # Модель назвала число, которого нет среди прочитанных кнопок — не кликаем
-            return None, False
+    norm = [_digits_only(o) for o in options]
+    if not all(norm) or len(set(norm)) != 4 or norm.count(ans) != 1:
+        return None, False
 
-    x1, y1, x2, y2 = coords
-    rx1, rx2 = sorted([x1, x2])
-    ry1, ry2 = sorted([y1, y2])
+    rx1, rx2 = sorted([coords[0], coords[2]])
+    ry1, ry2 = sorted([coords[1], coords[3]])
     width = rx2 - rx1
     height = ry2 - ry1
+    if height <= 0 or width <= 0:
+        return None, False
 
-    if height <= 0 or width / height < 2.8:
-        return coords, False
+    pixel_aspect = (width / height) * screen_aspect
+    if not (ROW_MIN_ASPECT <= pixel_aspect <= ROW_MAX_ASPECT):
+        return None, False
 
-    if len(norm_opts) >= 2 and all(norm_opts) and ans_digits in norm_opts:
-        idx = norm_opts.index(ans_digits)
-        slot_w = width / len(norm_opts)
-        sx1 = rx1 + idx * slot_w
-        sx2 = sx1 + slot_w
-        return [round(sx1, 1), ry1, round(sx2, 1), ry2], True
+    idx = norm.index(ans)
+    slot = width / 4.0
+    return [round(rx1 + idx * slot, 1), ry1, round(rx1 + (idx + 1) * slot, 1), ry2], True
 
-    # Числовая проверка, но широкая рамка на весь ряд и разделить её не удалось
-    return None, False
+
+def crop_center_zoom(
+    img: Image.Image,
+    frac: float = 0.5,
+) -> tuple[Image.Image, tuple[float, float, float, float]]:
+    """Вырезает центральную область кадра (по умолчанию 50% ширины и высоты) и увеличивает
+    её до 1280 px по ширине. Возвращает (изображение, (offset_x, offset_y, frac_w, frac_h))
+    для обратного пересчёта координат в систему полного кадра."""
+    w, h = img.size
+    left = int(w * (1 - frac) / 2)
+    top = int(h * (1 - frac) / 2)
+    cw = max(1, int(w * frac))
+    ch = max(1, int(h * frac))
+    crop = img.crop((left, top, left + cw, top + ch))
+    crop = crop.resize((1280, max(1, round(1280 * ch / cw))), Image.LANCZOS)
+    return crop, (left / w, top / h, cw / w, ch / h)
+
+
+def remap_bbox_from_crop(bbox: object, box: tuple[float, float, float, float]) -> object:
+    """Переводит bbox_2d (0..1000 относительно обрезки) в 0..1000 относительно полного кадра."""
+    c = parse_bbox(bbox)
+    if c is None:
+        return bbox
+    ox, oy, fw, fh = box
+    return [
+        ox * 1000 + c[0] * fw,
+        oy * 1000 + c[1] * fh,
+        ox * 1000 + c[2] * fw,
+        oy * 1000 + c[3] * fh,
+    ]
 
 
 def bbox_to_click(coords: list[float], monitor: dict) -> tuple[int, int]:
@@ -1897,8 +1945,14 @@ def run_session() -> None:
                                 or (recover_player_errors and probe_spinner_rgb(sct, monitor, img_after))
                             )
 
+                            # Если рамка капчи отбракована — следующий запрос идёт по
+                            # увеличенной обрезке центра экрана (при temperature=0 повтор
+                            # того же кадра дал бы тот же самый ответ).
+                            zoom_next = False
+
                             for attempt in range(1, max_click_attempts + 1):
-                                temp = 0.3 if attempt > 1 else 0.0
+                                temp = 0.0
+                                zoom, zoom_next = zoom_next, False
                                 tag = f" (попытка {attempt}/{max_click_attempts})" if attempt > 1 else ""
                                 recheck_tag = " [перепроверка]" if is_recheck and attempt == 1 else ""
                                 log(f"Экран замер — проверяю через ИИ{recheck_tag}{tag}...", kind="ai", monitor=idx)
@@ -1908,15 +1962,23 @@ def run_session() -> None:
                                 ai_used = True
                                 model_loaded = True
 
+                                zoom_box = None
+                                ai_img = current_img
+                                if zoom:
+                                    ai_img, zoom_box = crop_center_zoom(current_img)
+                                    log("Повторный запрос по увеличенной области капчи.", kind="info", monitor=idx)
+
                                 result = ask_ai(
                                     client,
                                     model_id,
-                                    current_img,
+                                    ai_img,
                                     temperature=temp,
                                     auto_unload=auto_unload,
                                     recover_player_errors=recover_player_errors,
                                     failed_buttons=failed_error_btns[idx],
                                 )
+                                if zoom_box and result.get("found") and result.get("bbox_2d") is not None:
+                                    result["bbox_2d"] = remap_bbox_from_crop(result["bbox_2d"], zoom_box)
                                 log(f"Ответ за {time.time() - t0:.2f} сек: {result}", kind="ai", monitor=idx)
 
                                 if result.get("found"):
@@ -1932,15 +1994,19 @@ def run_session() -> None:
                                     elif event_type == "check" and is_sequential_options(result.get("options")):
                                         reject_reason = f"Ряд {result.get('options')} похож на номера серий под плеером, а не на капчу — не кликаю."
                                     else:
-                                        coords, was_split = resolve_button_bbox(result, coords)
+                                        coords, was_split = resolve_button_bbox(
+                                            result, coords, monitor["width"] / monitor["height"]
+                                        )
                                         if coords is None:
                                             reject_reason = (
                                                 f"Не удалось безопасно сопоставить кнопку '{result.get('answer')}' "
-                                                f"с options {result.get('options')} — повторяю запрос."
+                                                f"с options {result.get('options')} (рамка не похожа на ряд из 4 кнопок) — не кликаю."
                                             )
 
                                     if reject_reason is not None:
                                         log(reject_reason, kind="warn", monitor=idx)
+                                        if event_type == "check":
+                                            zoom_next = True
                                         if attempt < max_click_attempts:
                                             continue
                                         if spinner_detected and recover_player_errors:
@@ -1957,8 +2023,19 @@ def run_session() -> None:
 
                                     if was_split:
                                         log(
-                                            f"Модель обвела весь ряд — вырезал нужную кнопку '{result.get('answer')}': {coords}",
-                                            kind="warn",
+                                            f"Рамка ряда принята — по индексу выбрал кнопку '{result.get('answer')}': {coords}",
+                                            kind="info",
+                                            monitor=idx,
+                                        )
+
+                                    if event_type == "check":
+                                        opts = [_digits_only(o) for o in (result.get("options") or [])]
+                                        ans_d = _digits_only(result.get("answer"))
+                                        sel = opts.index(ans_d) if ans_d in opts else -1
+                                        log(
+                                            f"CAPTCHA: answer={result.get('answer')} options={result.get('options')} "
+                                            f"index={sel} final_bbox={coords}",
+                                            kind="info",
                                             monitor=idx,
                                         )
 
