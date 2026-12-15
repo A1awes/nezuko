@@ -31,8 +31,21 @@ jobs:
           pytest -v tests/test_nezuko.py
 
       - name: Build nezuko.exe
+        shell: pwsh
         run: |
-          pyinstaller --clean --noconfirm nezuko.spec
+          if (Test-Path "nezuko.spec") {
+            pyinstaller --clean --noconfirm nezuko.spec
+          } else {
+            pyinstaller --clean --noconfirm --onefile --console --name nezuko `
+              --hidden-import mss --hidden-import mss.windows `
+              --hidden-import pyautogui --hidden-import pyscreeze `
+              --hidden-import pytweening --hidden-import mouseinfo `
+              --hidden-import pygetwindow --hidden-import pyrect `
+              --hidden-import PIL --hidden-import PIL.Image --hidden-import PIL.ImageDraw `
+              --hidden-import numpy --hidden-import httpx --hidden-import openai `
+              --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy --exclude-module pandas `
+              nezuko.py
+          }
 
       - name: Verify executable & checksum
         shell: pwsh
