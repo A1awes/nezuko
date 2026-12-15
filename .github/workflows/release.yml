@@ -33,10 +33,16 @@ jobs:
       - name: Build nezuko.exe
         shell: pwsh
         run: |
+          $iconArgs = @()
+          if (Test-Path "assets/nezuko.ico") {
+            $iconArgs = @("--icon", "assets/nezuko.ico")
+          } elseif (Test-Path "nezuko.ico") {
+            $iconArgs = @("--icon", "nezuko.ico")
+          }
           if (Test-Path "nezuko.spec") {
-            pyinstaller --clean --noconfirm nezuko.spec
+            pyinstaller --clean --noconfirm @iconArgs nezuko.spec
           } else {
-            pyinstaller --clean --noconfirm --onefile --console --name nezuko `
+            pyinstaller --clean --noconfirm --onefile --console --name nezuko @iconArgs `
               --hidden-import mss --hidden-import mss.windows `
               --hidden-import pyautogui --hidden-import pyscreeze `
               --hidden-import pytweening --hidden-import mouseinfo `
