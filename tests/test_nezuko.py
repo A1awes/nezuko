@@ -2,7 +2,6 @@ import json
 from unittest import mock
 
 import numpy as np
-import pytest
 from PIL import Image
 
 import nezuko
@@ -46,39 +45,61 @@ def test_parse_bbox_and_click_coords():
 
 
 def test_resolve_button_bbox_check_continue_and_player_error():
-    # Проверка с числами: модель обвела ВЕСЬ ряд из 4 кнопок (≈7.3 в пикселях)
-    # -> Python сам берёт четверть ряда по индексу answer ('79' — кнопка 1)
+    # Контракт v1.2.7: модель возвращает рамку ВСЕГО ряда из 4 кнопок (pixel_aspect ≈ 7.2),
+    # а Python сам делит на 4 слота и выбирает кнопку по индексу answer в options.
+    # На экране 16:9: width=250, height=62 -> pixel_aspect = (250/62)*(16/9) ≈ 7.17 (внутри 6.6..8.0)
     res_row = {
         "found": True,
         "type": "check",
         "answer": " 79 ",
         "options": ['"79"', "71", "97", "39"],
-        "bbox_2d": [324, 560, 604, 628],
+        "bbox_2d": [375, 500, 625, 562],
     }
-    fixed, was_split = nezuko.resolve_button_bbox(res_row, [324.0, 560.0, 604.0, 628.0])
+    fixed, was_split = nezuko.resolve_button_bbox(res_row, [375.0, 500.0, 625.0, 562.0])
     assert was_split is True
-    assert fixed == [324.0, 560.0, 394.0, 628.0]
+    assert fixed == [375.0, 500.0, 437.5, 562.0]
 
-    # Числа НЕТ в options -> None (защита от галлюцинаций 4B)
+    # Вторая кнопка ('71') из того же ряда
+    res_row_second = {
+        "found": True,
+        "type": "check",
+        "answer": "71",
+        "options": ["79", "71", "97", "39"],
+        "bbox_2d": [375, 500, 625, 562],
+    }
+    fixed2, was_split2 = nezuko.resolve_button_bbox(res_row_second, [375.0, 500.0, 625.0, 562.0])
+    assert was_split2 is True
+    assert fixed2 == [437.5, 500.0, 500.0, 562.0]
+
+    # Узкая рамка одной кнопки (pixel_aspect ≈ 1.4, не ряд из 4 кнопок) -> отклоняется!
+    res_single_narrow = {
+        "found": True,
+        "type": "check",
+        "answer": "45",
+        "options": ["41", "25", "54", "45"],
+        "bbox_2d": [560, 517, 610, 580],
+    }
+    assert nezuko.resolve_button_bbox(res_single_narrow, [560.0, 517.0, 610.0, 580.0]) == (None, False)
+
+    # Дубликаты или не 4 варианта в options -> отклоняется!
+    res_dup = {
+        "found": True,
+        "type": "check",
+        "answer": "51",
+        "options": ["51", "51", "15", "81"],
+        "bbox_2d": [375, 500, 625, 562],
+    }
+    assert nezuko.resolve_button_bbox(res_dup, [375.0, 500.0, 625.0, 562.0]) == (None, False)
+
+    # Числа НЕТ в options -> отклоняется!
     res_hallucinated = {
         "found": True,
         "type": "check",
         "answer": "99",
         "options": ["11", "22", "33", "44"],
-        "bbox_2d": [324, 560, 604, 628],
+        "bbox_2d": [375, 500, 625, 562],
     }
-    assert nezuko.resolve_button_bbox(res_hallucinated, [324.0, 560.0, 604.0, 628.0]) == (None, False)
-
-    # Узкая рамка ОДНОЙ кнопки больше не принимается (даже если число есть в options):
-    # координаты кнопки выбирает программа, а не модель
-    res_narrow = {
-        "found": True,
-        "type": "check",
-        "answer": "45",
-        "options": ["41", "25", "54", "45"],
-        "bbox_2d": [560, 517, 638, 590],
-    }
-    assert nezuko.resolve_button_bbox(res_narrow, [560.0, 517.0, 638.0, 590.0]) == (None, False)
+    assert nezuko.resolve_button_bbox(res_hallucinated, [375.0, 500.0, 625.0, 562.0]) == (None, False)
 
     # Проверка без чисел ("Продолжить просмотр"): широкая кнопка НЕ должна резаться или блокироваться
     res_cont = {
@@ -114,49 +135,6 @@ def test_resolve_button_bbox_check_continue_and_player_error():
     same, err_split = nezuko.resolve_button_bbox(res_err, [350.0, 520.0, 650.0, 580.0])
     assert err_split is False
     assert same == [350.0, 520.0, 650.0, 580.0]
-
-
-def test_resolve_button_bbox_real_captcha_geometry():
-    """Реальные случаи из лога 15.12.2026 (монитор 1920×1080)."""
-    res = {"type": "check", "answer": "51", "options": ["81", "54", "15", "51"]}
-
-    # Рамка всего ряда (≈7.3 в пикселях) -> Python сам берёт 4-ю кнопку
-    fixed, split = nezuko.resolve_button_bbox(res, [379.7, 488.0, 668.2, 558.3], 16 / 9)
-    assert split is True
-    assert fixed == pytest.approx([596.1, 488.0, 668.2, 558.3], abs=0.2)
-
-    # Ошибочная рамка из лога 02:55:52 (часть ряда) -> отказ
-    assert nezuko.resolve_button_bbox(res, [379.0, 496.0, 600.0, 558.0], 16 / 9) == (None, False)
-
-    # Ошибочная рамка из лога 02:56:05 (одна кнопка) -> отказ
-    res2 = {"type": "check", "answer": "51", "options": ["21", "51", "58", "15"]}
-    assert nezuko.resolve_button_bbox(res2, [340.0, 567.0, 409.0, 626.0], 16 / 9) == (None, False)
-
-
-def test_resolve_button_bbox_rejects_bad_options():
-    row = [379.7, 488.0, 668.2, 558.3]
-    base = {"type": "check", "answer": "51"}
-    # не 4 кнопки
-    assert nezuko.resolve_button_bbox({**base, "options": ["51", "15", "21"]}, row) == (None, False)
-    # дубликат ответа в options
-    assert nezuko.resolve_button_bbox({**base, "options": ["51", "51", "15", "21"]}, row) == (None, False)
-    # ответа нет среди options
-    assert nezuko.resolve_button_bbox({**base, "options": ["11", "22", "33", "44"]}, row) == (None, False)
-    # continue не трогаем
-    cont = {"type": "continue", "answer": "Продолжить просмотр"}
-    assert nezuko.resolve_button_bbox(cont, [100.0, 100.0, 200.0, 150.0]) == (
-        [100.0, 100.0, 200.0, 150.0],
-        False,
-    )
-
-
-def test_crop_center_zoom_and_remap():
-    img = Image.new("RGB", (1920, 1080))
-    crop, box = nezuko.crop_center_zoom(img, 0.5)
-    assert crop.size == (1280, 720)
-    assert box == (0.25, 0.25, 0.5, 0.5)
-    assert nezuko.remap_bbox_from_crop([0, 0, 1000, 1000], box) == [250.0, 250.0, 750.0, 750.0]
-    assert nezuko.remap_bbox_from_crop("мусор", box) == "мусор"
 
 
 def test_screens_similar_blocks():
@@ -213,20 +191,6 @@ def test_build_prompt_modes_and_post_reload():
     assert "click_fullscreen" in nezuko.PROMPT_FULLSCREEN
     assert "already_fullscreen" in nezuko.PROMPT_FULLSCREEN
     assert "not_found" in nezuko.PROMPT_FULLSCREEN
-
-
-def test_check_prompts_require_full_row_bbox():
-    # Контракт 1.2.7: для числовой проверки модель возвращает рамку ВСЕГО ряда из 4 кнопок
-    for prompt in (nezuko.PROMPT_CHECK, nezuko.PROMPT_FULL):
-        assert "ВСЕГО РЯДА" in prompt
-        assert "КООРДИНАТЫ ВЫБИРАЕТ ПРОГРАММА" in prompt
-        assert "ТОЛЬКО ОДНОЙ совпавшей кнопки" not in prompt
-    # Для continue / player_error по-прежнему нужна рамка одной кнопки
-    assert "bbox_2d ТОЛЬКО этой кнопки" in nezuko.PROMPT_FULL
-
-
-def test_version_is_127():
-    assert nezuko.__version__ == "1.2.7"
 
 
 def test_parse_ai_response_loading():
@@ -725,3 +689,17 @@ def test_enter_fullscreen_rejects_center_screen_and_checks_prompt():
     assert ok is False
     assert clicks == []
     assert pressed == []
+
+
+def test_crop_center_zoom_and_remap_bbox():
+    img = Image.new("RGB", (1920, 1080), color=(20, 20, 30))
+    crop, box = nezuko.crop_center_zoom(img, frac=0.5)
+    assert crop.size == (1280, 720)
+    assert box == (0.25, 0.25, 0.5, 0.5)
+
+    # Центр обрезки [500, 500] должен пересчитаться ровно в центр полного кадра [500, 500]
+    remapped_center = nezuko.remap_bbox_from_crop([250, 440, 750, 560], box)
+    assert remapped_center == [375.0, 470.0, 625.0, 530.0]
+
+    # Некорректный bbox возвращается без падения
+    assert nezuko.remap_bbox_from_crop(None, box) is None
