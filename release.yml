@@ -1,0 +1,62 @@
+name: Release EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Run unit tests
+        run: |
+          $env:PYTHONPATH = "."
+          pytest -v tests/test_nezuko.py
+
+      - name: Build nezuko.exe
+        shell: pwsh
+        run: |
+          if (Test-Path "nezuko.spec") {
+            pyinstaller --clean --noconfirm nezuko.spec
+          } else {
+            pyinstaller --clean --noconfirm --onefile --console --name nezuko `
+              --hidden-import mss --hidden-import mss.windows `
+              --hidden-import pyautogui --hidden-import pyscreeze `
+              --hidden-import pytweening --hidden-import mouseinfo `
+              --hidden-import pygetwindow --hidden-import pyrect `
+              --hidden-import PIL --hidden-import PIL.Image --hidden-import PIL.ImageDraw `
+              --hidden-import numpy --hidden-import httpx --hidden-import openai `
+              --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy --exclude-module pandas `
+              nezuko.py
+          }
+
+      - name: Verify executable & checksum
+        shell: pwsh
+        run: |
+          ./dist/nezuko.exe --version
+          $hash = (Get-FileHash ./dist/nezuko.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  nezuko.exe" | Out-File -FilePath ./dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/nezuko.exe
+            dist/SHA256SUMS.txt
